@@ -174,7 +174,7 @@ router.get('/events', sseAuth, (req, res) => {
 
   if (!sseClients.has(userId)) sseClients.set(userId, new Set());
   sseClients.get(userId).add(res);
-  const unregisterSse = sse.register(res);
+  const unregisterSse = sse.register(res, userId);
 
   const heartbeat = setInterval(() => {
     try {

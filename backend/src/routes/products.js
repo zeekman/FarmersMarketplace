@@ -12,8 +12,8 @@ const { sendBackInStockEmail } = require('../utils/mailer');
 const { sendPushToUser } = require('../utils/pushNotifications');
 const AutomaticOrderProcessor = require('../services/AutomaticOrderProcessor');
 const logger = require('../logger');
-const { stockClients, broadcastStockUpdate } = require('../utils/stockUpdates');
-const sse = require('../utils/sse');
+const { broadcastStockUpdate } = require('../utils/stockUpdates');
+const { stockStream } = require('./sseStreams');
 
 
 const VALID_ALLERGENS = ['gluten', 'nuts', 'dairy', 'eggs', 'soy', 'shellfish'];
@@ -852,37 +852,7 @@ router.get('/:id/price-history', async (req, res) => {
 });
 
 // GET /api/products/:id/stock-stream — public SSE endpoint
-router.get('/:id/stock-stream', async (req, res) => {
-  const productId = req.params.id;
-  const { rows } = await db.query('SELECT quantity FROM products WHERE id = $1', [productId]);
-  if (!rows[0]) return res.status(404).json({ error: 'Product not found' });
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  // Send current stock immediately
-  res.write(`data: ${JSON.stringify({ quantity: rows[0].quantity })}\n\n`);
-
-  // Register client
-  if (!stockClients.has(productId)) stockClients.set(productId, new Set());
-  stockClients.get(productId).add(res);
-  const unregisterSse = sse.register(res);
-
-  // Heartbeat every 30 s to prevent proxy timeouts
-  const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 30000);
-
-  req.on('close', () => {
-    clearInterval(heartbeat);
-    unregisterSse();
-    const clients = stockClients.get(productId);
-    if (clients) {
-      clients.delete(res);
-      if (clients.size === 0) stockClients.delete(productId);
-    }
-  });
-});
+router.get('/:id/stock-stream', stockStream);
 
 /**
  * @swagger
