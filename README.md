@@ -227,6 +227,8 @@ Per-user and per-IP rate limits (`backend/src/middleware/rateLimitPerUser.js`) u
 
 The in-memory fallback is fine for local dev and single-process deployments, but it is **not suitable for long-running, high-cardinality production traffic** — set `REDIS_URL` for those deployments so limiter state is bounded and shared across processes.
 
+Messages, reviews, disputes, back-in-stock alerts and bulk product imports each have a per-user limit (admins are exempt). A request over the limit gets a `429` with code `rate_limit_exceeded` and a `Retry-After` header. Defaults and the environment variables that change them are listed in [docs/deployment.md](docs/deployment.md#rate-limiting-optional).
+
 ## Soroban Contract Layout
 
 The repository currently maintains two Soroban contract layouts. They are

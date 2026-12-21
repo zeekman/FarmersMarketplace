@@ -4,6 +4,7 @@ const auth = require('../middleware/auth');
 const requireEmailVerified = require('../middleware/requireEmailVerified');
 const cache = require('../cache');
 const validate = require('../middleware/validate');
+const { stockAlertLimit } = require('../middleware/userRateLimits');
 const upload = require('../middleware/upload');
 const { err } = require('../middleware/error');
 const { sanitizeText } = require('../utils/sanitize');
@@ -614,7 +615,7 @@ router.patch('/:id/restock', auth, restockProduct);
 router.post('/:id/restock', auth, restockProduct);
 
 // POST /api/products/:id/alert
-router.post('/:id/alert', auth, async (req, res) => {
+router.post('/:id/alert', auth, stockAlertLimit, async (req, res) => {
   if (req.user.role !== 'buyer') return err(res, 403, 'Only buyers can set alerts', 'forbidden');
   const { rows } = await db.query('SELECT id, quantity FROM products WHERE id = $1', [req.params.id]);
   if (!rows[0]) return err(res, 404, 'Product not found', 'not_found');
