@@ -303,14 +303,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Until #1715/#1718 consolidate the layouts, every deployable crate
-          # is built and tested here, including the legacy `contract/` tree.
-          - crate: contract
-            lockfile: contract/Cargo.lock
-          - crate: contract/reward-token
-            lockfile: contract/Cargo.lock
-          - crate: contract/carbon-offset
-            lockfile: contract/Cargo.lock
+          # The legacy `contract/` tree was consolidated into the `contracts/`
+          # workspace (#1715/#1718); every deployable crate lives there now.
           - crate: contracts
             lockfile: contracts/Cargo.lock
     defaults:
