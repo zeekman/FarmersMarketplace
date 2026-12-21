@@ -52,22 +52,10 @@ const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_COOP_SIGNERS: u32 = 15;
 /// Maximum limit for paginated escrow queries to prevent excessive read costs. (#980)
 const MAX_ESCROW_PAGE_SIZE: u32 = 100;
-/// Maximum number of order IDs kept per buyer/farmer index; the oldest is dropped
-/// first. (#876, #1289)
-const MAX_INDEX_ENTRIES: u32 = 1_000;
-
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
 /// Upper bound on the platform fee (500 bps = 5%), per ADR 0002. Enforced by
 /// `initialize()` / `set_fee_bps()` and re-checked whenever the stored value is read.
 const MAX_FEE_BPS: u32 = 500;
-/// first. (#876)
 
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
-/// Upper bound on the platform fee (10%), enforced by `initialize()` and re-checked
-/// whenever the stored value is read.
-const MAX_FEE_BPS: u32 = 1_000;
 /// Maximum order_ids kept per address in the buyer/farmer escrow indexes. (#1289)
 /// Each deposit rewrites the whole index vector, so read/write cost grows
 /// linearly with its length. Once full, only the oldest *settled* entry is
@@ -2320,7 +2308,6 @@ impl EscrowContract {
         members: Vec<BytesN<32>>,
         threshold: u32,
     ) -> Result<(), EscrowError> {
-    pub fn set_coop(env: Env, members: Vec<BytesN<32>>, threshold: u32) -> Result<(), EscrowError> {
         let transfer: AdminTransfer = env
             .storage()
             .instance()
@@ -2341,10 +2328,6 @@ impl EscrowContract {
                     return Err(EscrowError::InvalidCoopConfig);
                 }
             }
-        // A threshold of 0 would let `multisig_release` pay out with no signatures at
-        // all, and one above the member count could never be met.
-        if threshold == 0 || threshold > members.len() as u32 {
-            return Err(EscrowError::InvalidAmount);
         }
 
         let config = CoopConfig { members, threshold };
@@ -2384,13 +2367,6 @@ impl EscrowContract {
         order_id: u64,
         signatures: Vec<Bytes>,
     ) -> Result<(), EscrowError> {
-        let mut escrow: Escrow = env
-        let coop: CoopConfig = env
-            .storage()
-            .instance()
-            .get(&DataKey::CoopConfig)
-            .ok_or(EscrowError::CoopNotConfigured)?;
-
         let escrow: Escrow = env
             .storage()
             .persistent()
@@ -2466,90 +2442,6 @@ impl EscrowContract {
 
         // Effects before interactions.
         Self::settle_to_farmer(&env, order_id, escrow).map(|_| ())
-        // #1240 — Soroban invocations are atomic: if this transfer fails (token
-        // paused/frozen, insufficient contract balance) the whole invocation
-        // reverts, so no status/balance write in this contract is committed.
-        // The same guarantee covers every other token transfer in this file
-        // (release, refund, stream withdraw/cancel).
-        let token_client = token::Client::new(&env, &escrow.token);
-        token_client.transfer(
-            &env.current_contract_address(),
-            &escrow.farmer,
-            &escrow.amount,
-        );
-
-        escrow.status = EscrowStatus::Released;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(order_id), &escrow);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Escrow(order_id), TTL_MIN, TTL_MAX);
-
-        let token_client = token::Client::new(&env, &escrow.token);
-        let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
-        let fee_amount = fm_compute_fee(escrow.amount, fee_bps).expect("fee calculation overflow");
-        let after_fee = escrow.amount - fee_amount;
-        let royalty_amount: i128 = match &escrow.cooperative_address {
-            Some(_) => fm_compute_fee(after_fee, escrow.cooperative_royalty_bps).expect("fee calculation overflow"),
-            None => 0,
-        };
-        let farmer_amount = after_fee - royalty_amount;
-
-        if fee_amount > 0 {
-            let fee_dest: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::FeeDestination)
-                .or_else(|| env.storage().instance().get(&DataKey::Platform))
-                .ok_or(EscrowError::NotFound)?;
-            token_client.transfer(&env.current_contract_address(), &fee_dest, &fee_amount);
-        }
-        if royalty_amount > 0 {
-            if let Some(ref coop_addr) = escrow.cooperative_address {
-                token_client.transfer(&env.current_contract_address(), coop_addr, &royalty_amount);
-                env.events().publish(
-                    (symbol_short!("escrow"), symbol_short!("royalty"), order_id),
-                    (coop_addr.clone(), royalty_amount),
-                );
-            }
-        }
-        token_client.transfer(
-            &env.current_contract_address(),
-            &escrow.farmer,
-            &farmer_amount,
-        );
-
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("release")),
-            (order_id, farmer_amount, fee_amount),
-        );
-
-        // #851 — mint buyer rewards without blocking settlement
-        let reward_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RewardBps)
-            .unwrap_or(100);
-        let reward_amount = fm_compute_fee(farmer_amount, reward_bps).expect("fee calculation overflow");
-        if let Some(reward_token_address) = env.storage().instance().get(&DataKey::RewardTokenContract) {
-            let mint_args = soroban_sdk::vec![
-                &env,
-                escrow.buyer.clone().into_val(&env),
-                reward_amount.into_val(&env),
-            ];
-            let mint_result = env.try_invoke_contract::<(), EscrowError>(
-                &reward_token_address,
-                &symbol_short!("mint"),
-                mint_args,
-            );
-            if !matches!(mint_result, Ok(Ok(()))) {
-                env.events()
-                    .publish(("escrow", "mint_failed", order_id), ());
-            }
-        }
-
-        Ok(())
     }
 
     /// Read-only view of the full contract configuration. (CT-28)
@@ -5844,15 +5736,15 @@ mod deposit_path_test {
         let members = sdk_vec![&fx.env, member];
         // threshold 0 would make multisig_release payable with zero signatures
         assert_eq!(
-            fx.client().try_set_coop(&members, &0),
-            Err(Ok(EscrowError::InvalidAmount))
+            fx.client().try_set_coop(&fx.coop, &members, &0),
+            Err(Ok(EscrowError::InvalidCoopConfig))
         );
         // threshold above the member count can never be satisfied
         assert_eq!(
-            fx.client().try_set_coop(&members, &2),
-            Err(Ok(EscrowError::InvalidAmount))
+            fx.client().try_set_coop(&fx.coop, &members, &2),
+            Err(Ok(EscrowError::InvalidCoopConfig))
         );
-        assert_eq!(fx.client().try_set_coop(&members, &1), Ok(Ok(())));
+        assert_eq!(fx.client().try_set_coop(&fx.coop, &members, &1), Ok(Ok(())));
     }
 
     #[test]
@@ -6032,10 +5924,10 @@ mod deposit_path_test {
                 Err(EscrowError::InDispute)
             );
 
-            EscrowContract::resolve_dispute(env.clone(), 1, true).unwrap();
+            EscrowContract::resolve_dispute(env.clone(), 1, 0).unwrap();
             assert_eq!(
                 EscrowContract::get(env, 1).unwrap().status,
-                EscrowStatus::Released
+                EscrowStatus::Refunded
             );
         });
     }
@@ -6174,7 +6066,7 @@ mod deposit_path_test {
         let s = setup();
         deposit(&s, 1, &s.buyer);
         s.client.dispute(&1, &s.buyer);
-        s.client.resolve_dispute(&1, &true);
+        s.client.resolve_dispute(&1, &10_000);
         assert_eq!(TokenClient::new(&s.env, &s.token).balance(&s.farmer), AMOUNT);
     }
 

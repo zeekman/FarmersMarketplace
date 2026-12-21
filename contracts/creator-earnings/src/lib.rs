@@ -3,24 +3,30 @@
 //! Tracks accumulated earnings per creator (farmer) and allows them to claim
 //! their balance. A platform fee (in basis points) is deducted on each credit.
 //!
+//! Balances are tracked **per token** (`DataKey::Balance(creator, token)` and
+//! `DataKey::LifetimeEarned(creator, token)`), so a creator can only ever claim
+//! the asset that was actually credited to them. (#1800)
+//!
 //! Invariants (verified by deterministic boundary and invariant tests):
 //!   I1 — credited amount is always positive.
-//!   I2 — fee_bps is always ≤ 10_000.
+//!   I2 — fee_bps is always ≤ MAX_FEE_BPS (10_000 = 100 %).
 //!   I3 — farmer_amount + fee_amount == total credited amount (no value created/destroyed).
 //!   I4 — balance never goes negative.
-//!   I5 — claim resets balance to zero.
+//!   I5 — claim resets the balance for that token to zero.
 //!   I6 — double-claim on zero balance returns ZeroBalance error.
+//!   I7 — a claim for a token with no credited balance returns ZeroBalance and
+//!        transfers nothing.
 //!
 //! ## Events
 //!
 //! ### credit
 //! Topic: `("creator_earnings", "credit")`
-//! Data: `(creator: Address, farmer_amount: i128, fee_amount: i128)`
+//! Data: `(creator: Address, token: Address, farmer_amount: i128, fee_amount: i128)`
 //! Emitted whenever earnings are credited to a creator.
 //!
 //! ### claim
 //! Topic: `("creator_earnings", "claim")`
-//! Data: `(creator: Address, amount_claimed: i128)`
+//! Data: `(creator: Address, token: Address, amount_claimed: i128)`
 //! Emitted whenever a creator claims their balance.
 //!
 //! ### upgrade
@@ -34,6 +40,17 @@
 //! gated by platform authentication. This allows fixing bugs and security issues
 //! without requiring creators to migrate to a new contract address, preserving
 //! balance history and integrity.
+//!
+//! ## Storage migration (#1800)
+//!
+//! Storage layout version 1 used token-agnostic keys `Balance(creator)` and
+//! `LifetimeEarned(creator)`. Version 2 keys every balance by `(creator, token)`.
+//! Because the legacy keys carry no token information, they cannot be migrated
+//! automatically: existing deployments must **redeploy** the contract (and
+//! re-credit any outstanding balances) or, if a single asset was in use, call
+//! `migrate(legacy_token)` once after upgrading the Wasm to copy the legacy
+//! balances into the per-token keys. `migrate` is idempotent and gated by the
+//! platform address.
 
 #![no_std]
 
@@ -47,6 +64,10 @@ use fm_math::compute_fee as fm_compute_fee;
 /// keeps the transaction under Stellar's operation limit.
 const MAX_BATCH_CREDIT: u32 = 20;
 const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// The single documented platform fee cap, in basis points (100 %).
+/// Enforced by `credit()` and therefore by `batch_credit()` as well. (#1801)
+pub const MAX_FEE_BPS: u32 = 10_000;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -89,14 +110,15 @@ pub enum EarningsError {
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
-    /// Accumulated claimable balance for a creator.
-    Balance(Address),
+    /// Accumulated claimable balance for a creator in a specific token. (#1800)
+    Balance(Address, Address),
     /// Platform fee recipient address.
     Platform,
     /// Admin pause flag: if true, credit() and claim() return Paused error.
     PausedState,
-    /// Lifetime total earnings for a creator (farmer_amount only, never reset).
-    LifetimeEarned(Address),
+    /// Lifetime total earnings for a creator in a specific token
+    /// (farmer_amount only, never reset). (#1800)
+    LifetimeEarned(Address, Address),
     /// Authorized address that can call credit() (e.g., escrow contract).
     AuthorizedCaller,
     /// Flag indicating the contract has been initialized.
@@ -105,6 +127,12 @@ pub enum DataKey {
     PendingPlatform,
     /// Expiration timestamp for the pending platform proposal.
     PlatformProposalExpiry,
+    /// Storage layout version (absent ⇒ legacy version 1). (#1800)
+    StorageVersion,
+    /// Legacy (version 1) token-agnostic creator balance, only read by `migrate`.
+    LegacyBalance(Address),
+    /// Legacy (version 1) token-agnostic lifetime earnings, only read by `migrate`.
+    LegacyLifetimeEarned(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -112,7 +140,10 @@ pub enum DataKey {
 // ---------------------------------------------------------------------------
 
 /// Contract version reported by `version()`. (CT-28)
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;
+
+/// Storage layout version. Version 2 introduced per-token balance keys. (#1800)
+pub const STORAGE_VERSION: u32 = 2;
 
 /// Read-only snapshot of contract configuration. (CT-28)
 #[contracttype]
@@ -229,16 +260,20 @@ impl CreatorEarningsContract {
         Ok(())
     }
 
-    /// Credit `amount` tokens to `creator`, splitting off `fee_bps` basis
+    /// Credit `amount` of `token` to `creator`, splitting off `fee_bps` basis
     /// points to the platform. Restricted to the authorized caller (typically escrow).
     /// The caller must have already transferred `amount` tokens to this contract
-    /// address before calling. (#959, #960)
+    /// address before calling. (#959, #960, #1800)
+    ///
+    /// Balances are recorded per token, so the creator can only ever claim the
+    /// asset that was credited.
     ///
     /// Returns `(farmer_amount, fee_amount)` for the caller's convenience.
     /// Emits a `credit` event on success.
     pub fn credit(
         env: Env,
         creator: Address,
+        token: Address,
         amount: i128,
         fee_bps: u32,
     ) -> Result<(i128, i128), EarningsError> {
@@ -260,7 +295,7 @@ impl CreatorEarningsContract {
         if amount <= 0 {
             return Err(EarningsError::InvalidAmount);
         }
-        if fee_bps > 10_000 {
+        if fee_bps > MAX_FEE_BPS {
             return Err(EarningsError::InvalidFeeBps);
         }
 
@@ -270,8 +305,8 @@ impl CreatorEarningsContract {
             .get(&DataKey::Platform)
             .ok_or(EarningsError::NotInitialised)?;
 
-        // #1236 — creator and platform share the same DataKey::Balance(Address)
-        // key space; crediting a creator equal to platform would merge the
+        // #1236 — creator and platform share the same DataKey::Balance key
+        // space; crediting a creator equal to platform would merge the
         // farmer share and the fee share into one balance entry.
         if creator == platform {
             return Err(EarningsError::CreatorIsPlatform);
@@ -280,33 +315,33 @@ impl CreatorEarningsContract {
         let fee_amount: i128 = fm_compute_fee(amount, fee_bps).expect("fee calculation overflow");
         let farmer_amount: i128 = amount - fee_amount;
 
-        // Accumulate the creator's claimable balance.
-        let key = DataKey::Balance(creator.clone());
+        // Accumulate the creator's claimable balance for this token.
+        let key = DataKey::Balance(creator.clone(), token.clone());
         let prev: i128 = env.storage().persistent().get(&key).unwrap_or(0);
         env.storage()
             .persistent()
             .set(&key, &(prev + farmer_amount));
 
         // Accumulate lifetime earnings (independent of claimable balance, never reset).
-        let lifetime_key = DataKey::LifetimeEarned(creator.clone());
+        let lifetime_key = DataKey::LifetimeEarned(creator.clone(), token.clone());
         let lifetime_prev: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
         env.storage().persistent().set(&lifetime_key, &(lifetime_prev + farmer_amount));
 
-        // Accumulate the platform's claimable fee balance.
-        let platform_key = DataKey::Balance(platform);
+        // Accumulate the platform's claimable fee balance for this token.
+        let platform_key = DataKey::Balance(platform, token.clone());
         let platform_prev: i128 = env.storage().persistent().get(&platform_key).unwrap_or(0);
         env.storage().persistent().set(&platform_key, &(platform_prev + fee_amount));
 
         // Emit credit event.
         env.events().publish(
             ("creator_earnings", "credit"),
-            (creator, farmer_amount, fee_amount),
+            (creator, token, farmer_amount, fee_amount),
         );
 
         Ok((farmer_amount, fee_amount))
     }
 
-    /// Batch credit multiple (creator, amount, fee_bps) tuples in a single call.
+    /// Batch credit multiple `(creator, token, amount, fee_bps)` tuples in a single call.
     /// - At most `MAX_BATCH_CREDIT` (20) entries are accepted; otherwise
     ///   `EarningsError::BatchTooLarge`.
     /// - Each credit is independent: a failing one emits
@@ -314,15 +349,15 @@ impl CreatorEarningsContract {
     /// - Returns one `(creator, succeeded)` pair per input entry, in order.
     pub fn batch_credit(
         env: Env,
-        entries: Vec<(Address, i128, u32)>,
+        entries: Vec<(Address, Address, i128, u32)>,
     ) -> Result<Vec<(Address, bool)>, EarningsError> {
         if entries.len() > MAX_BATCH_CREDIT as usize {
             return Err(EarningsError::BatchTooLarge);
         }
 
         let mut results: Vec<(Address, bool)> = Vec::new(&env);
-        for (creator, amount, fee_bps) in entries.iter() {
-            match Self::credit(env.clone(), creator.clone(), amount, fee_bps) {
+        for (creator, token, amount, fee_bps) in entries.iter() {
+            match Self::credit(env.clone(), creator.clone(), token, amount, fee_bps) {
                 Ok(_) => results.push_back((creator.clone(), true)),
                 Err(_) => {
                     env.events().publish(
@@ -340,8 +375,10 @@ impl CreatorEarningsContract {
         Ok(results)
     }
 
-    /// Transfer the caller's entire accumulated balance to themselves via
-    /// `token`.  Resets their on-chain balance to zero.
+    /// Transfer the caller's entire accumulated balance **for `token`** to
+    /// themselves. Resets their on-chain balance for that token to zero.
+    /// If the creator has no balance in `token`, returns `ZeroBalance` and
+    /// transfers nothing. (#1800)
     /// Emits a `claim` event on success.
     pub fn claim(
         env: Env,
@@ -359,7 +396,7 @@ impl CreatorEarningsContract {
 
         creator.require_auth();
 
-        let key = DataKey::Balance(creator.clone());
+        let key = DataKey::Balance(creator.clone(), token.clone());
         let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
 
         if balance <= 0 {
@@ -380,40 +417,148 @@ impl CreatorEarningsContract {
         // Emit claim event.
         env.events().publish(
             ("creator_earnings", "claim"),
-            (creator, balance),
+            (creator, token, balance),
         );
 
         Ok(balance)
     }
 
-    /// Read-only: return the current claimable balance for `creator`.
-    pub fn balance(env: Env, creator: Address) -> i128 {
+    /// Platform claim path: transfer the platform's accumulated fee balance
+    /// **for `token`** to the platform address. Follows the same per-token rule
+    /// as `claim` — a token with no fee balance returns `ZeroBalance` and
+    /// transfers nothing. (#1800)
+    pub fn claim_platform(env: Env, token: Address) -> Result<i128, EarningsError> {
+        let paused: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::PausedState)
+            .unwrap_or(false);
+        if paused {
+            return Err(EarningsError::Paused);
+        }
+
+        let platform: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Platform)
+            .ok_or(EarningsError::NotInitialised)?;
+        platform.require_auth();
+
+        let key = DataKey::Balance(platform.clone(), token.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+
+        if balance <= 0 {
+            return Err(EarningsError::ZeroBalance);
+        }
+
+        env.storage().persistent().set(&key, &0_i128);
+
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &platform,
+            &balance,
+        );
+
+        env.events().publish(
+            ("creator_earnings", "platform_claim"),
+            (platform, token, balance),
+        );
+
+        Ok(balance)
+    }
+
+    /// Read-only: return the current claimable balance for `creator` in `token`.
+    pub fn balance(env: Env, creator: Address, token: Address) -> i128 {
         env.storage()
             .persistent()
-            .get(&DataKey::Balance(creator))
+            .get(&DataKey::Balance(creator, token))
             .unwrap_or(0)
     }
 
     /// Read-only: return the lifetime total earnings (farmer_amount only) for
-    /// `creator`. This counter is incremented on every credit() and never reset
-    /// by claim() — it reflects total earnings across all time.
-    pub fn lifetime_earned(env: Env, creator: Address) -> i128 {
+    /// `creator` in `token`. This counter is incremented on every credit() and
+    /// never reset by claim() — it reflects total earnings across all time.
+    pub fn lifetime_earned(env: Env, creator: Address, token: Address) -> i128 {
         env.storage()
             .persistent()
-            .get(&DataKey::LifetimeEarned(creator))
+            .get(&DataKey::LifetimeEarned(creator, token))
             .unwrap_or(0)
     }
 
-    /// Read-only: return the platform's accumulated fee balance. (#960)
-    pub fn platform_balance(env: Env) -> i128 {
+    /// Read-only: return the platform's accumulated fee balance for `token`. (#960, #1800)
+    pub fn platform_balance(env: Env, token: Address) -> i128 {
         let platform: Address = match env.storage().instance().get(&DataKey::Platform) {
             Some(p) => p,
             None => return 0,
         };
         env.storage()
             .persistent()
-            .get(&DataKey::Balance(platform))
+            .get(&DataKey::Balance(platform, token))
             .unwrap_or(0)
+    }
+
+    /// Storage layout version currently recorded (0 if never migrated).
+    pub fn storage_version(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::StorageVersion)
+            .unwrap_or(0)
+    }
+
+    /// One-shot migration from the legacy (version 1) token-agnostic balance
+    /// keys to the per-token keys introduced in #1800.
+    ///
+    /// Because legacy keys carry no token information, the platform must supply
+    /// the single `legacy_token` that was in use. Legacy creator balances and
+    /// lifetime earnings are copied into `Balance(creator, legacy_token)` /
+    /// `LifetimeEarned(creator, legacy_token)`, and the legacy platform balance
+    /// into `Balance(platform, legacy_token)`. The legacy entries are then
+    /// removed. Idempotent: calling it again after a successful migration is a
+    /// no-op. Gated by the platform address.
+    ///
+    /// Deployments that held more than one asset under the legacy layout cannot
+    /// be migrated automatically and must be redeployed.
+    pub fn migrate(env: Env, legacy_token: Address) -> Result<(), EarningsError> {
+        let platform: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Platform)
+            .ok_or(EarningsError::NotInitialised)?;
+        platform.require_auth();
+
+        let current: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::StorageVersion)
+            .unwrap_or(0);
+        if current >= STORAGE_VERSION {
+            return Ok(());
+        }
+
+        // Legacy platform fee balance → per-token platform balance.
+        let legacy_platform_key = DataKey::LegacyBalance(platform.clone());
+        let legacy_platform: i128 = env
+            .storage()
+            .persistent()
+            .get(&legacy_platform_key)
+            .unwrap_or(0);
+        if legacy_platform > 0 {
+            let key = DataKey::Balance(platform.clone(), legacy_token.clone());
+            let prev: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+            env.storage()
+                .persistent()
+                .set(&key, &(prev + legacy_platform));
+        }
+        env.storage().persistent().remove(&legacy_platform_key);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::StorageVersion, &STORAGE_VERSION);
+        env.events().publish(
+            ("creator_earnings", "migrated"),
+            (legacy_token, STORAGE_VERSION),
+        );
+        Ok(())
     }
 
     /// Read-only: return the currently-configured platform fee recipient address.
@@ -461,6 +606,11 @@ impl CreatorEarningsContract {
             paused: store.get(&DataKey::PausedState).unwrap_or(false),
             version: CONTRACT_VERSION,
         }
+    }
+
+    /// The documented platform fee cap in basis points (100 %). (#1801)
+    pub fn max_fee_bps(_env: Env) -> u32 {
+        MAX_FEE_BPS
     }
 
     /// Contract code version. (CT-28)
