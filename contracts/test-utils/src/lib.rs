@@ -86,94 +86,101 @@ pub mod noop {
 }
 pub use noop::NoopToken;
 
-#[contracttype]
-#[derive(Clone)]
-enum RewardKey {
-    Minter,
-    RateBps,
-    MaxSupply,
-    TotalSupply,
-    Balance(Address),
-}
+/// Own module: `#[contractimpl]` emits per-function items, so two contracts that
+/// both export `mint`/`balance` cannot share one.
+pub mod reward {
+    use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
 
-/// Mock of the real `reward-token` contract surface used by escrow.
-///
-/// Exposes `mint(to, amount)` (minter-auth) and `mint_for_order(to, xlm_amount)`
-/// which applies the token's own `reward_rate_bps`. A `max_supply` cap lets
-/// tests trigger `MaxSupplyExceeded` to verify escrow's `try_` handling.
-#[contract]
-pub struct MockRewardToken;
-
-#[contractimpl]
-impl MockRewardToken {
-    pub fn initialize(env: Env, minter: Address, rate_bps: u32, max_supply: i128) {
-        env.storage().instance().set(&RewardKey::Minter, &minter);
-        env.storage().instance().set(&RewardKey::RateBps, &rate_bps);
-        env.storage().instance().set(&RewardKey::MaxSupply, &max_supply);
-        env.storage().instance().set(&RewardKey::TotalSupply, &0i128);
+    #[contracttype]
+    #[derive(Clone)]
+    enum RewardKey {
+        Minter,
+        RateBps,
+        MaxSupply,
+        TotalSupply,
+        Balance(Address),
     }
 
-    pub fn set_minter(env: Env, minter: Address) {
-        env.storage().instance().set(&RewardKey::Minter, &minter);
-    }
+    /// Mock of the real `reward-token` contract surface used by escrow.
+    ///
+    /// Exposes `mint(to, amount)` (minter-auth) and `mint_for_order(to, xlm_amount)`
+    /// which applies the token's own `reward_rate_bps`. A `max_supply` cap lets
+    /// tests trigger `MaxSupplyExceeded` to verify escrow's `try_` handling.
+    #[contract]
+    pub struct MockRewardToken;
 
-    pub fn minter(env: Env) -> Address {
-        env.storage().instance().get(&RewardKey::Minter).unwrap()
-    }
-
-    pub fn reward_rate_bps(env: Env) -> u32 {
-        env.storage().instance().get(&RewardKey::RateBps).unwrap()
-    }
-
-    pub fn mint(env: Env, to: Address, amount: i128) {
-        let minter: Address = env.storage().instance().get(&RewardKey::Minter).unwrap();
-        minter.require_auth();
-        Self::do_mint(&env, to, amount);
-    }
-
-    pub fn mint_for_order(env: Env, to: Address, xlm_amount: i128) -> i128 {
-        let minter: Address = env.storage().instance().get(&RewardKey::Minter).unwrap();
-        minter.require_auth();
-        let rate: u32 = env.storage().instance().get(&RewardKey::RateBps).unwrap();
-        let reward = xlm_amount * (rate as i128) / 10_000;
-        Self::do_mint(&env, to, reward);
-        reward
-    }
-
-    pub fn balance(env: Env, id: Address) -> i128 {
-        env.storage()
-            .persistent()
-            .get(&RewardKey::Balance(id))
-            .unwrap_or(0)
-    }
-
-    pub fn total_supply(env: Env) -> i128 {
-        env.storage()
-            .instance()
-            .get(&RewardKey::TotalSupply)
-            .unwrap_or(0)
-    }
-
-    fn do_mint(env: &Env, to: Address, amount: i128) {
-        let total: i128 = env
-            .storage()
-            .instance()
-            .get(&RewardKey::TotalSupply)
-            .unwrap_or(0);
-        let max: i128 = env
-            .storage()
-            .instance()
-            .get(&RewardKey::MaxSupply)
-            .unwrap_or(i128::MAX);
-        if total + amount > max {
-            panic!("MaxSupplyExceeded");
+    #[contractimpl]
+    impl MockRewardToken {
+        pub fn initialize(env: Env, minter: Address, rate_bps: u32, max_supply: i128) {
+            env.storage().instance().set(&RewardKey::Minter, &minter);
+            env.storage().instance().set(&RewardKey::RateBps, &rate_bps);
+            env.storage().instance().set(&RewardKey::MaxSupply, &max_supply);
+            env.storage().instance().set(&RewardKey::TotalSupply, &0i128);
         }
-        let bal = Self::balance(env.clone(), to.clone());
-        env.storage()
-            .persistent()
-            .set(&RewardKey::Balance(to), &(bal + amount));
-        env.storage()
-            .instance()
-            .set(&RewardKey::TotalSupply, &(total + amount));
+
+        pub fn set_minter(env: Env, minter: Address) {
+            env.storage().instance().set(&RewardKey::Minter, &minter);
+        }
+
+        pub fn minter(env: Env) -> Address {
+            env.storage().instance().get(&RewardKey::Minter).unwrap()
+        }
+
+        pub fn reward_rate_bps(env: Env) -> u32 {
+            env.storage().instance().get(&RewardKey::RateBps).unwrap()
+        }
+
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let minter: Address = env.storage().instance().get(&RewardKey::Minter).unwrap();
+            minter.require_auth();
+            Self::do_mint(&env, to, amount);
+        }
+
+        pub fn mint_for_order(env: Env, to: Address, xlm_amount: i128) -> i128 {
+            let minter: Address = env.storage().instance().get(&RewardKey::Minter).unwrap();
+            minter.require_auth();
+            let rate: u32 = env.storage().instance().get(&RewardKey::RateBps).unwrap();
+            let reward = xlm_amount * (rate as i128) / 10_000;
+            Self::do_mint(&env, to, reward);
+            reward
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage()
+                .persistent()
+                .get(&RewardKey::Balance(id))
+                .unwrap_or(0)
+        }
+
+        pub fn total_supply(env: Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&RewardKey::TotalSupply)
+                .unwrap_or(0)
+        }
+
+        fn do_mint(env: &Env, to: Address, amount: i128) {
+            let total: i128 = env
+                .storage()
+                .instance()
+                .get(&RewardKey::TotalSupply)
+                .unwrap_or(0);
+            let max: i128 = env
+                .storage()
+                .instance()
+                .get(&RewardKey::MaxSupply)
+                .unwrap_or(i128::MAX);
+            if total + amount > max {
+                panic!("MaxSupplyExceeded");
+            }
+            let bal = Self::balance(env.clone(), to.clone());
+            env.storage()
+                .persistent()
+                .set(&RewardKey::Balance(to), &(bal + amount));
+            env.storage()
+                .instance()
+                .set(&RewardKey::TotalSupply, &(total + amount));
+        }
     }
 }
+pub use reward::MockRewardToken;

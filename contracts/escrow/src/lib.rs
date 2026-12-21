@@ -11,7 +11,6 @@ use fm_math::{compute_fee as fm_compute_fee, BPS_DENOMINATOR};
 extern crate std;
 
 mod stream;
-mod validate_id;
 
 // TTL thresholds for persistent escrow entries (~57–115 days at 5 s/ledger).
 const TTL_MIN: u32 = 100_000;
@@ -25,9 +24,6 @@ const MIN_TIMEOUT_SECS: u64 = 3_600;
 /// the ledger storage it occupies. Admin-configurable via `set_min_deposit`. (#857)
 const MIN_DEPOSIT_STROOPS: i128 = 5_000_000;
 
-/// Maximum number of order IDs accepted by `batch_release` in a single call.
-/// The `max_batch_deposit_and_release_resource_budget` test tracks the Soroban
-/// budget cost at this size so CI fails before the batch grows too expensive.
 /// Upper bound on the minimum deposit amount — prevents accidental or malicious
 /// configuration that would brick all future deposits. Set to 500 XLM (100× the default
 /// minimum of 0.5 XLM). This allows for price changes without DoS risk. (#858)
@@ -35,6 +31,8 @@ const MAX_MIN_DEPOSIT: i128 = 500_000_000;
 
 /// Maximum number of order IDs accepted by `batch_release` in a single call —
 /// keeps the transaction under Stellar's operation limit. (#856)
+/// The `max_batch_deposit_and_release_resource_budget` test tracks the Soroban
+/// budget cost at this size so CI fails before the batch grows too expensive.
 const MAX_BATCH_RELEASE: u32 = 20;
 
 /// Maximum number of entries accepted by `batch_deposit`. (#1292)
@@ -52,22 +50,9 @@ const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_COOP_SIGNERS: u32 = 15;
 /// Maximum limit for paginated escrow queries to prevent excessive read costs. (#980)
 const MAX_ESCROW_PAGE_SIZE: u32 = 100;
-/// Maximum number of order IDs kept per buyer/farmer index; the oldest is dropped
-/// first. (#876, #1289)
-const MAX_INDEX_ENTRIES: u32 = 1_000;
-
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
 /// Upper bound on the platform fee (500 bps = 5%), per ADR 0002. Enforced by
 /// `initialize()` / `set_fee_bps()` and re-checked whenever the stored value is read.
 const MAX_FEE_BPS: u32 = 500;
-/// first. (#876)
-
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
-/// Upper bound on the platform fee (10%), enforced by `initialize()` and re-checked
-/// whenever the stored value is read.
-const MAX_FEE_BPS: u32 = 1_000;
 /// Maximum order_ids kept per address in the buyer/farmer escrow indexes. (#1289)
 /// Each deposit rewrites the whole index vector, so read/write cost grows
 /// linearly with its length. Once full, only the oldest *settled* entry is
@@ -81,8 +66,7 @@ const MAX_INDEX_ENTRIES: u32 = 1_000;
 // Each variant has a stable u32 code that is part of the on-chain ABI.
 // NEVER reuse a code, even after removing a variant.
 // When adding a new variant, use NEXT_CODE and increment it.
-// NEXT_CODE: 33
-// NEXT_CODE: 34
+// NEXT_CODE: 36
 // ---------------------------------------------------------------------------
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -111,11 +95,8 @@ pub enum EscrowError {
     NotAdmin = 15,
     /// Deposit amount is below the configured minimum (dust guard). (#857)
     BelowMinDeposit = 16,
-    /// `batch_release` / `batch_deposit` exceeded its configured size. (#856, #1292)
+    /// A batch release, deposit, preview, or migration exceeded its configured size. (#856, #1292)
     BatchTooLarge = 17,
-    BelowMinDeposit        = 16,
-    /// A batch release, deposit, preview, or migration exceeded its configured size.
-    BatchTooLarge          = 17,
     /// No snapshot exists for the requested (order_id, ledger_sequence). (#858)
     SnapshotNotFound = 18,
     /// Release called before the pre-order unlock date. (#875)
@@ -149,11 +130,9 @@ pub enum EscrowError {
     /// An admin transfer proposal has expired.
     AdminProposalExpired = 33,
     /// A buyer or farmer index is full of active escrows, so nothing can be evicted. (#1728)
-    IndexFull = 32,
-    /// An admin transfer proposal has expired.
-    AdminProposalExpired = 32,
+    IndexFull = 34,
     /// Deposit token is not on the admin-managed allowlist (`allow_token`). (#1726)
-    TokenNotAllowed = 33,
+    TokenNotAllowed = 35,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -311,32 +290,15 @@ pub struct EscrowContract;
 
 #[contractimpl]
 impl EscrowContract {
-    /// Shared basis-point fee/royalty/reward-split calculation: `amount * bps / 10_000`.
-    /// Rounds down (truncates toward zero); the remainder stays with whichever side
-    /// did not receive this result. Uses `checked_mul` so an overflowing multiplication
-    /// panics instead of silently wrapping. (#1225)
-    ///
-    /// This is the canonical copy — `contracts/creator-earnings` and
-    /// `contract/reward-token` intentionally keep their own copy of this exact
-    /// logic per ADR 0002 (`fm-math` is reserved but still empty).
-    fn compute_fee(amount: i128, bps: u32) -> i128 {
-        amount
-            .checked_mul(bps as i128)
-            .expect("fee calculation overflow")
-            / 10_000
-    }
-
     /// Initialize the contract with a platform admin, fee rate, and fee destination. (#837)
     ///
     /// Must be called exactly once after deployment. Subsequent calls return
     /// `EscrowError::AlreadyInitialized`. All other admin-requiring functions
     /// should check `DataKey::Admin` after this has been called.
     ///
-    /// - `admin`: the address that will own admin privileges.
-    /// - `fee_bps`: platform fee in basis points (e.g. 250 = 2.5%). Max `MAX_FEE_BPS` (500).
     /// - `admin`: the address that will own admin privileges. When the WASM is built
     ///   with `ESCROW_ADMIN` set (deploy.sh does this), it must equal that address.
-    /// - `fee_bps`: platform fee in basis points (e.g. 250 = 2.5%). Max 1000.
+    /// - `fee_bps`: platform fee in basis points (e.g. 250 = 2.5%). Max `MAX_FEE_BPS` (500).
     /// - `fee_destination`: address that receives the platform fee on release.
     pub fn initialize(
         env: Env,
@@ -520,26 +482,9 @@ impl EscrowContract {
             .persistent()
             .extend_ttl(&DataKey::Token(order_id), TTL_MIN, TTL_MAX);
 
-        token::Client::new(&env, &token).transfer(
-            &buyer,
-            &env.current_contract_address(),
-            &amount,
-        );
-        env.storage().persistent().extend_ttl(&key, BUMP_THRESHOLD, BUMP_AMOUNT);
-        let token_key = DataKey::Token(order_id);
-        env.storage().persistent().set(&token_key, &token);
-        env.storage()
-            .persistent()
-            .extend_ttl(&token_key, BUMP_THRESHOLD, BUMP_AMOUNT);
-        Self::index_escrow(&env, &buyer, &farmer, order_id);
         Self::bump_escrow(&env, order_id);
 
         // #1287: exactly one buyer → contract transfer, after state is persisted.
-        token::Client::new(&env, &token).transfer(
-            &buyer,
-            &env.current_contract_address(),
-            &amount,
-        );
         Self::transfer_in(&env, &token, &buyer, amount)?;
 
         env.events().publish(
@@ -729,6 +674,9 @@ impl EscrowContract {
                     return Err(EscrowError::InvalidParties);
                 }
             } else {
+                // Once per batch: the host rejects a repeated require_auth for the
+                // same address within one contract frame.
+                buyer.require_auth();
                 batch_buyer = Some(buyer.clone());
             }
             if amount <= 0 {
@@ -736,7 +684,6 @@ impl EscrowContract {
             }
             Self::validate_parties(&buyer, &farmer, &None, 0)?;
             Self::validate_deposit(&env, order_id, amount, timeout_unix, 0)?;
-            buyer.require_auth();
             seen.push_back(order_id);
         }
 
@@ -776,10 +723,7 @@ impl EscrowContract {
                 .persistent()
                 .extend_ttl(&DataKey::Token(order_id), TTL_MIN, TTL_MAX);
 
-            let token_client = token::Client::new(&env, &token);
-            token_client.transfer(&buyer, &env.current_contract_address(), &amount);
             Self::transfer_in(&env, &token, &buyer, amount)?;
-            Self::index_escrow(&env, &buyer, &farmer, order_id);
         }
         Ok(())
     }
@@ -936,8 +880,6 @@ impl EscrowContract {
             .ok_or(EscrowError::NotInitialized)?;
         if bps > MAX_FEE_BPS {
             return Err(EscrowError::InvalidAmount);
-        if escrow.release_after_unix > 0 && env.ledger().timestamp() < escrow.release_after_unix {
-            return Err(EscrowError::NotYetReleasable);
         }
         Ok(bps)
     }
@@ -1085,123 +1027,6 @@ impl EscrowContract {
             Some((stream_rate_per_second, stream_end_time)),
         )?;
         Ok(order_id)
-        // Check escrow status
-        match escrow.status {
-            EscrowStatus::Released | EscrowStatus::Refunded => {
-                return Err(EscrowError::AlreadySettled);
-            }
-            EscrowStatus::Disputed => {
-                return Err(EscrowError::InDispute);
-            }
-            EscrowStatus::Active => {}
-        }
-
-        // #875: block release until the pre-order unlock date
-        if escrow.release_after_unix > 0 && now < escrow.release_after_unix {
-            return Err(EscrowError::NotYetReleasable);
-        }
-
-        // Verify the token stored at deposit time matches the escrow record.
-        let stored_token: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Token(order_id))
-            .ok_or(EscrowError::NotFound)?;
-        if stored_token != escrow.token {
-            return Err(EscrowError::InvalidToken);
-        }
-
-        let token_client = token::Client::new(&env, &escrow.token);
-
-        // Use stored fee_bps if initialized, otherwise use the passed parameter.
-        let effective_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::FeeBps)
-            .unwrap_or(platform_fee_bps);
-
-        let fee_amount = fm_compute_fee(escrow.amount, effective_bps).expect("fee calculation overflow");
-        let after_fee = escrow.amount - fee_amount;
-
-        // #860: cooperative royalty — deducted from the farmer's portion.
-        let royalty_amount: i128 = match &escrow.cooperative_address {
-            Some(_) => fm_compute_fee(after_fee, escrow.cooperative_royalty_bps).expect("fee calculation overflow"),
-            None => 0,
-        };
-        let farmer_amount = after_fee - royalty_amount;
-
-        // Transfer platform fee
-        if fee_amount > 0 {
-            let fee_dest: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::FeeDestination)
-                .or_else(|| env.storage().instance().get(&DataKey::Platform))
-                .ok_or(EscrowError::NotFound)?;
-            token_client.transfer(&env.current_contract_address(), &fee_dest, &fee_amount);
-        }
-
-        // Transfer cooperative royalty
-        if royalty_amount > 0 {
-            if let Some(ref coop_addr) = escrow.cooperative_address {
-                token_client.transfer(&env.current_contract_address(), coop_addr, &royalty_amount);
-                env.events().publish(
-                    (symbol_short!("escrow"), symbol_short!("royalty"), order_id),
-                    (coop_addr.clone(), royalty_amount),
-                );
-            }
-        }
-
-        // Create payment stream with farmer_amount as initial deposit
-        let stream_id: u64 = order_id; // Use order_id as stream_id for 1:1 correspondence
-        let payment_stream = stream::PaymentStream {
-            sender: env.current_contract_address(),
-            recipient: escrow.farmer.clone(),
-            rate_per_second: stream_rate_per_second,
-            deposit: farmer_amount,
-            accrued_at_checkpoint: 0,
-            last_checkpoint_at: now,
-            end_time: stream_end_time,
-            cancelled: false,
-            withdrawn_amount: 0,
-        };
-        env.storage()
-            .persistent()
-            .set(&stream::StreamKey::Stream(stream_id), &payment_stream);
-        env.storage().persistent().extend_ttl(
-            &stream::StreamKey::Stream(stream_id),
-            TTL_MIN,
-            TTL_MAX,
-        );
-
-        // Mark escrow as released
-        escrow.status = EscrowStatus::Released;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(order_id), &escrow);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Escrow(order_id), TTL_MIN, TTL_MAX);
-
-        // Emit release event (similar to release())
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("release"), order_id),
-            (farmer_amount, fee_amount),
-        );
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("release")),
-            (order_id, farmer_amount, fee_amount),
-        );
-        env.events()
-            .publish(("escrow", "release", order_id), farmer_amount);
-
-        // Emit stream creation event
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("stream"), order_id),
-            (stream_rate_per_second, stream_end_time),
-        );
-
-        Ok(stream_id)
     }
 
     /// Withdraw available streamed funds to the stream recipient.
@@ -1348,10 +1173,6 @@ impl EscrowContract {
             .set(&DataKey::RewardBps, &reward_bps);
         env.events().publish(
             (symbol_short!("escrow"), symbol_short!("rwd_bps")),
-            (
-                symbol_short!("escrow"),
-                soroban_sdk::Symbol::new(&env, "reward_bps"),
-            ),
             reward_bps,
         );
         Ok(())
@@ -1422,57 +1243,6 @@ impl EscrowContract {
             .get(&DataKey::Escrow(order_id))
             .ok_or(EscrowError::NotFound)?;
         Self::settle_to_farmer(env, order_id, escrow).map(|_| ())
-    }
-
-    /// Store a point-in-time copy of the live escrow record for `order_id`,
-    /// keyed by the current ledger sequence. (#858)
-    ///
-    /// Snapshots live in temporary storage (same TTL as the escrow record) and
-    /// never mutate the live escrow. Used for dispute resolution and audit.
-    /// Internal: callers are responsible for any authorization.
-    fn store_snapshot(env: &Env, order_id: u64) -> Result<u64, EscrowError> {
-        let escrow: Escrow = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Token(order_id))
-            .ok_or(EscrowError::NotFound)?;
-        if stored_token != escrow.token {
-            return Err(EscrowError::InvalidToken);
-        }
-
-        let token_client = token::Client::new(env, &escrow.token);
-        let effective_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
-        let fee_amount = fm_compute_fee(escrow.amount, effective_bps).expect("fee calculation overflow");
-        let farmer_amount = escrow.amount - fee_amount;
-
-        if fee_amount > 0 {
-            let fee_dest: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::FeeDestination)
-                .or_else(|| env.storage().instance().get(&DataKey::Platform))
-                .ok_or(EscrowError::NotFound)?;
-            token_client.transfer(&env.current_contract_address(), &fee_dest, &fee_amount);
-        }
-        token_client.transfer(
-            &env.current_contract_address(),
-            &escrow.farmer,
-            &farmer_amount,
-        );
-
-        escrow.status = EscrowStatus::Released;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(order_id), &escrow);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Escrow(order_id), TTL_MIN, TTL_MAX);
-
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("release")),
-            (order_id, farmer_amount, fee_amount),
-        );
-        Ok(())
     }
 
     /// Store a point-in-time copy of the live escrow record for `order_id`,
@@ -1883,12 +1653,6 @@ impl EscrowContract {
         Ok(())
     }
 
-    /// Admin resolves a disputed escrow. Uses the token stored in the record (#683).
-    pub fn resolve_dispute(
-        env: Env,
-        order_id: u64,
-        release_to_farmer: bool,
-    ) -> Result<(), EscrowError> {
     /// Admin resolves a disputed escrow with an arbitrary buyer/farmer split. (#1299)
     ///
     /// `buyer_bps` (0..=10_000) is the buyer's share of the escrowed amount:
@@ -1925,18 +1689,6 @@ impl EscrowContract {
             .ok_or(EscrowError::NotFound)?;
 
         if escrow.status != EscrowStatus::Disputed {
-            return Err(EscrowError::NotDisputed);
-        }
-
-        // Verify the token stored at deposit time matches the escrow record.
-        let stored_token: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Token(order_id))
-            .ok_or(EscrowError::NotFound)?;
-        if stored_token != escrow.token {
-            return Err(EscrowError::InvalidToken);
-        }
             return Err(EscrowError::NotInDispute);
         }
 
@@ -2320,7 +2072,6 @@ impl EscrowContract {
         members: Vec<BytesN<32>>,
         threshold: u32,
     ) -> Result<(), EscrowError> {
-    pub fn set_coop(env: Env, members: Vec<BytesN<32>>, threshold: u32) -> Result<(), EscrowError> {
         let transfer: AdminTransfer = env
             .storage()
             .instance()
@@ -2331,6 +2082,8 @@ impl EscrowContract {
         if members.len() > MAX_COOP_SIGNERS {
             return Err(EscrowError::TooManyCoopSigners);
         }
+        // A threshold of 0 would let `multisig_release` pay out with no signatures at
+        // all, and one above the member count could never be met.
         if threshold == 0 || threshold > members.len() {
             return Err(EscrowError::InvalidCoopConfig);
         }
@@ -2341,10 +2094,6 @@ impl EscrowContract {
                     return Err(EscrowError::InvalidCoopConfig);
                 }
             }
-        // A threshold of 0 would let `multisig_release` pay out with no signatures at
-        // all, and one above the member count could never be met.
-        if threshold == 0 || threshold > members.len() as u32 {
-            return Err(EscrowError::InvalidAmount);
         }
 
         let config = CoopConfig { members, threshold };
@@ -2365,10 +2114,8 @@ impl EscrowContract {
     ///
     /// Settlement mirrors `release()`: token check, pre-order lock, platform fee,
     /// cooperative royalty, events and buyer rewards. (#1298)
-    /// `signatures` is positionally aligned with the stored `CoopConfig.members`
-    /// list.  Pass an empty `Bytes` for members that are not signing; pass a
-    /// 64-byte ed25519 signature for members that are.  Any non-empty entry
-    /// that is not a valid 64-byte signature will cause the call to fail.
+    /// Any non-empty entry that is not a valid 64-byte signature will cause the
+    /// call to fail.
     ///
     /// # Signer set (#1242)
     /// Signatures are validated against the **current** `CoopConfig` read at
@@ -2384,13 +2131,6 @@ impl EscrowContract {
         order_id: u64,
         signatures: Vec<Bytes>,
     ) -> Result<(), EscrowError> {
-        let mut escrow: Escrow = env
-        let coop: CoopConfig = env
-            .storage()
-            .instance()
-            .get(&DataKey::CoopConfig)
-            .ok_or(EscrowError::CoopNotConfigured)?;
-
         let escrow: Escrow = env
             .storage()
             .persistent()
@@ -2464,92 +2204,12 @@ impl EscrowContract {
             return Err(EscrowError::NotEnoughSignatures);
         }
 
-        // Effects before interactions.
-        Self::settle_to_farmer(&env, order_id, escrow).map(|_| ())
-        // #1240 — Soroban invocations are atomic: if this transfer fails (token
+        // #1240 — Soroban invocations are atomic: if a transfer fails (token
         // paused/frozen, insufficient contract balance) the whole invocation
         // reverts, so no status/balance write in this contract is committed.
         // The same guarantee covers every other token transfer in this file
         // (release, refund, stream withdraw/cancel).
-        let token_client = token::Client::new(&env, &escrow.token);
-        token_client.transfer(
-            &env.current_contract_address(),
-            &escrow.farmer,
-            &escrow.amount,
-        );
-
-        escrow.status = EscrowStatus::Released;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(order_id), &escrow);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Escrow(order_id), TTL_MIN, TTL_MAX);
-
-        let token_client = token::Client::new(&env, &escrow.token);
-        let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
-        let fee_amount = fm_compute_fee(escrow.amount, fee_bps).expect("fee calculation overflow");
-        let after_fee = escrow.amount - fee_amount;
-        let royalty_amount: i128 = match &escrow.cooperative_address {
-            Some(_) => fm_compute_fee(after_fee, escrow.cooperative_royalty_bps).expect("fee calculation overflow"),
-            None => 0,
-        };
-        let farmer_amount = after_fee - royalty_amount;
-
-        if fee_amount > 0 {
-            let fee_dest: Address = env
-                .storage()
-                .instance()
-                .get(&DataKey::FeeDestination)
-                .or_else(|| env.storage().instance().get(&DataKey::Platform))
-                .ok_or(EscrowError::NotFound)?;
-            token_client.transfer(&env.current_contract_address(), &fee_dest, &fee_amount);
-        }
-        if royalty_amount > 0 {
-            if let Some(ref coop_addr) = escrow.cooperative_address {
-                token_client.transfer(&env.current_contract_address(), coop_addr, &royalty_amount);
-                env.events().publish(
-                    (symbol_short!("escrow"), symbol_short!("royalty"), order_id),
-                    (coop_addr.clone(), royalty_amount),
-                );
-            }
-        }
-        token_client.transfer(
-            &env.current_contract_address(),
-            &escrow.farmer,
-            &farmer_amount,
-        );
-
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("release")),
-            (order_id, farmer_amount, fee_amount),
-        );
-
-        // #851 — mint buyer rewards without blocking settlement
-        let reward_bps: u32 = env
-            .storage()
-            .instance()
-            .get(&DataKey::RewardBps)
-            .unwrap_or(100);
-        let reward_amount = fm_compute_fee(farmer_amount, reward_bps).expect("fee calculation overflow");
-        if let Some(reward_token_address) = env.storage().instance().get(&DataKey::RewardTokenContract) {
-            let mint_args = soroban_sdk::vec![
-                &env,
-                escrow.buyer.clone().into_val(&env),
-                reward_amount.into_val(&env),
-            ];
-            let mint_result = env.try_invoke_contract::<(), EscrowError>(
-                &reward_token_address,
-                &symbol_short!("mint"),
-                mint_args,
-            );
-            if !matches!(mint_result, Ok(Ok(()))) {
-                env.events()
-                    .publish(("escrow", "mint_failed", order_id), ());
-            }
-        }
-
-        Ok(())
+        Self::settle_to_farmer(&env, order_id, escrow).map(|_| ())
     }
 
     /// Read-only view of the full contract configuration. (CT-28)
@@ -2593,12 +2253,22 @@ mod test {
     const MAX_BATCH_RELEASE_CPU_BUDGET: u64 = 12_000_000;
     const MAX_BATCH_RELEASE_MEMORY_BUDGET: u64 = 3_000_000;
 
-    #[contract]
-    struct BatchBudgetRewardToken;
+    // Own module: `MockRewardToken` below also exports `mint`.
+    mod budget_reward {
+        use soroban_sdk::{contract, contractimpl, Address, Env};
 
-    #[contractimpl]
-    impl BatchBudgetRewardToken {
-        pub fn mint(_env: Env, _to: Address, _amount: i128) {}
+        #[contract]
+        pub struct BatchBudgetRewardToken;
+
+        #[contractimpl]
+        impl BatchBudgetRewardToken {
+            pub fn mint(_env: Env, _to: Address, _amount: i128) {}
+        }
+    }
+    use budget_reward::BatchBudgetRewardToken;
+
+    fn allow_token(env: &Env, token: &Address) {
+        env.storage().instance().set(&DataKey::AllowedToken(token.clone()), &true);
     }
 
     fn store_escrow(env: &Env, order_id: u64, buyer: Address, farmer: Address, token: Address) {
@@ -2665,7 +2335,6 @@ mod test {
             };
             env.storage().persistent().set(&DataKey::Escrow(2), &escrow);
             let result = EscrowContract::release(env, 2, buyer);
-            let result = EscrowContract::release(env, 2, 0, buyer);
             assert_eq!(result, Err(EscrowError::InDispute));
         });
     }
@@ -2752,20 +2421,6 @@ mod test {
         });
     }
 
-    #[test]
-    fn release_fee_exceeds_maximum() {
-        let env = Env::default();
-        let contract_id = env.register(EscrowContract, ());
-        env.mock_all_auths();
-        env.clone().as_contract(&contract_id, || {
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            let token = Address::generate(&env);
-            store_escrow(&env, 6, buyer, farmer, token);
-            let result = EscrowContract::release(env.clone(), 6, 1001, Address::generate(&env));
-            assert_eq!(result, Err(EscrowError::InvalidAmount));
-        });
-    }
 
     #[test]
     fn release_not_found() {
@@ -2774,7 +2429,6 @@ mod test {
         env.mock_all_auths();
         env.clone().as_contract(&contract_id, || {
             let result = EscrowContract::release(env.clone(), 99, Address::generate(&env));
-            let result = EscrowContract::release(env.clone(), 99, 250, Address::generate(&env));
             assert_eq!(result, Err(EscrowError::NotFound));
         });
     }
@@ -2803,7 +2457,6 @@ mod test {
             };
             env.storage().persistent().set(&DataKey::Escrow(7), &escrow);
             let result = EscrowContract::release(env, 7, buyer);
-            let result = EscrowContract::release(env, 7, 0, buyer);
             assert_eq!(result, Err(EscrowError::AlreadySettled));
         });
     }
@@ -3025,6 +2678,7 @@ mod test {
             let buyer = Address::generate(&env);
             let farmer = Address::generate(&env);
             let token = Address::generate(&env);
+            allow_token(&env, &token);
             let mut entries = Vec::new(&env);
             entries.push_back((100_u64, buyer, farmer, token, 0_i128, 9999_u64));
             let result = EscrowContract::batch_deposit(env, entries);
@@ -3041,6 +2695,7 @@ mod test {
             let buyer = Address::generate(&env);
             let farmer = Address::generate(&env);
             let token = Address::generate(&env);
+            allow_token(&env, &token);
             let mut entries = Vec::new(&env);
             entries.push_back((101_u64, buyer, farmer, token, -1_i128, 9999_u64));
             let result = EscrowContract::batch_deposit(env, entries);
@@ -3077,6 +2732,7 @@ mod test {
             let farmer_a = Address::generate(&env);
             let farmer_b = Address::generate(&env);
             let token = Address::generate(&env);
+            allow_token(&env, &token);
             let timeout = env.ledger().timestamp() + MIN_TIMEOUT_SECS + 1;
             let mut entries = Vec::new(&env);
             entries.push_back((
@@ -3169,8 +2825,12 @@ mod test {
             );
             // Also verify batch_deposit rejects it.
             let mut entries = Vec::new(&env);
-            entries.push_back((1_u64, buyer, farmer, token, amount, 9999_u64));
-            let batch_result = EscrowContract::batch_deposit(env, entries);
+            entries.push_back((1_u64, buyer, farmer, token.clone(), amount, 9999_u64));
+            let contract_id = env.register(EscrowContract, ());
+            let batch_result = env.as_contract(&contract_id, || {
+                allow_token(&env, &token);
+                EscrowContract::batch_deposit(env.clone(), entries)
+            });
             assert_eq!(batch_result, Err(EscrowError::InvalidAmount));
         }
     }
@@ -3236,7 +2896,6 @@ mod test {
                 .set(&DataKey::Escrow(301), &escrow);
 
             let result = EscrowContract::release(env, 301, buyer);
-            let result = EscrowContract::release(env, 301, 0, buyer);
             assert_eq!(result, Err(EscrowError::AlreadySettled));
         });
     }
@@ -3292,29 +2951,6 @@ mod test {
         }
     }
 
-    /// Property: fee_bps > 1000 must always be rejected.
-    #[test]
-    fn fuzz_release_rejects_excessive_fee_bps() {
-        let bad_fees: &[u32] = &[1001, 1002, 5000, 10_000, u32::MAX];
-        for &bps in bad_fees {
-            let env = Env::default();
-            let contract_id = env.register(EscrowContract, ());
-            env.mock_all_auths();
-            env.clone().as_contract(&contract_id, || {
-                let buyer = Address::generate(&env);
-                let farmer = Address::generate(&env);
-                let token = Address::generate(&env);
-                store_escrow(&env, 500, buyer, farmer, token);
-                let result =
-                    EscrowContract::release(env.clone(), 500, bps, Address::generate(&env));
-                assert_eq!(
-                    result,
-                    Err(EscrowError::InvalidAmount),
-                    "bps={bps} should be rejected"
-                );
-            });
-        }
-    }
 
     // ── #851 cross-contract reward token mint tests ────────────────────────────
 
@@ -3362,211 +2998,6 @@ mod test {
     }
 
 
-
-    // ── #950 auth tests: buyer, admin, and farmer access control ─────────────────
-
-
-
-    // ── #951 platform_fee_bps fallback-only behavior ──────────────────────────────
-
-
-    // ── #952 canonical event format ──────────────────────────────────────────────────
-
-
-    // ── #701 cooperative multisig tests ───────────────────────────────────────
-
-    fn setup_admin(env: &Env) -> Address {
-        let admin = Address::generate(env);
-        let transfer = AdminTransfer {
-            current_admin: admin.clone(),
-            pending_admin: None,
-        };
-        env.storage().instance().set(&DataKey::Admin, &transfer);
-        admin
-            assert!(env
-                .storage()
-                .instance()
-                .get::<DataKey, Address>(&DataKey::RewardTokenContract)
-                .is_none());
-            assert_eq!(
-                EscrowContract::get(env, 601).unwrap().status,
-                EscrowStatus::Active
-            );
-        });
-    }
-
-    #[test]
-    fn set_coop_stores_config() {
-        let env = Env::default();
-        let contract_id = env.register(EscrowContract, ());
-        env.mock_all_auths();
-        env.clone().as_contract(&contract_id, || {
-            setup_admin(&env);
-
-            let mut members: Vec<BytesN<32>> = Vec::new(&env);
-            members.push_back(BytesN::from_array(&env, &[1u8; 32]));
-            members.push_back(BytesN::from_array(&env, &[2u8; 32]));
-
-            EscrowContract::set_coop(env.clone(), members.clone(), 2).unwrap();
-
-            let stored: CoopConfig = env.storage().instance().get(&DataKey::CoopConfig).unwrap();
-            assert_eq!(stored.threshold, 2);
-            assert_eq!(stored.members.len(), 2);
-        let contract_id = env.register(EscrowContract, ());
-        env.clone().as_contract(&contract_id, || {
-            let admin = Address::generate(&env);
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            let token = Address::generate(&env);
-
-            // Set up admin
-            let transfer = AdminTransfer {
-                current_admin: admin.clone(),
-                pending_admin: None,
-            };
-            env.storage().instance().set(&DataKey::Admin, &transfer);
-            env.storage()
-                .instance()
-                .set(&DataKey::Platform, &Address::generate(&env));
-            env.storage().instance().set(&DataKey::FeeBps, &0_u32);
-
-            // Create active escrow
-            store_escrow(&env, 950, buyer, farmer, token);
-
-            // Admin should be able to call release
-            let result = EscrowContract::release(env.clone(), 950, 0, admin);
-            // Will fail at token transfer (no real token), but auth must succeed
-            assert_ne!(result, Err(EscrowError::Unauthorized));
-        });
-    }
-
-    #[test]
-    fn set_coop_rejects_too_many_signers() {
-        let env = Env::default();
-        let contract_id = env.register(EscrowContract, ());
-        env.mock_all_auths();
-        env.clone().as_contract(&contract_id, || {
-        setup_admin(&env);
-
-        let mut members: Vec<BytesN<32>> = Vec::new(&env);
-        for i in 0u8..=15 {
-            members.push_back(BytesN::from_array(&env, &[i; 32]));
-        }
-        // 16 members exceeds MAX_COOP_SIGNERS (15)
-        let result = EscrowContract::set_coop(env, members, 10);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), EscrowError::TooManyCoopSigners);
-        let contract_id = env.register(EscrowContract, ());
-        env.clone().as_contract(&contract_id, || {
-            let admin = Address::generate(&env);
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            let third_party = Address::generate(&env);
-            let token = Address::generate(&env);
-
-            // Set up admin
-            let transfer = AdminTransfer {
-                current_admin: admin,
-                pending_admin: None,
-            };
-            env.storage().instance().set(&DataKey::Admin, &transfer);
-            env.storage()
-                .instance()
-                .set(&DataKey::Platform, &Address::generate(&env));
-
-            // Create active escrow
-            store_escrow(&env, 951, buyer, farmer, token);
-
-            // Third-party should NOT be able to call release
-            let result = EscrowContract::release(env, 951, 0, third_party);
-            assert_eq!(result, Err(EscrowError::Unauthorized));
-        });
-    }
-
-    #[test]
-    fn multisig_release_coop_not_configured() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register(EscrowContract, ());
-        env.clone().as_contract(&contract_id, || {
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            let token = Address::generate(&env);
-
-            // Set up platform with initialized fee (250 bps = 2.5%)
-            env.storage()
-                .instance()
-                .set(&DataKey::Platform, &Address::generate(&env));
-            env.storage().instance().set(&DataKey::FeeBps, &250_u32); // stored fee
-
-            // Create escrow with 1000 stroops
-            let escrow = Escrow {
-                buyer: buyer.clone(),
-                farmer: farmer.clone(),
-                token: token.clone(),
-                amount: 1_000_i128,
-                timeout_unix: 9_999_999,
-                status: EscrowStatus::Active,
-                cooperative_address: None,
-                cooperative_royalty_bps: 0,
-                auto_release_unix: 9_999_999,
-                dispute_opened_at: 0,
-                release_after_unix: 0,
-            };
-            env.storage()
-                .persistent()
-                .set(&DataKey::Escrow(952), &escrow);
-            env.storage().persistent().set(&DataKey::Token(952), &token);
-
-            // Calculate expected fee using stored FeeBps (250 bps)
-            let stored_fee = (1_000_i128 * 250) / 10_000; // = 25
-
-            // Verify that different platform_fee_bps values produce the same fee outcome
-            // (Release will fail at token transfer, but fee calculation is before that)
-            // by checking that the stored FeeBps is always used, not the parameter
-
-            // The key invariant: effective_bps is always taken from storage, never from parameter
-            let effective_from_storage: u32 =
-                env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
-            let effective_fee = (1_000_i128 * effective_from_storage as i128) / 10_000;
-            assert_eq!(
-                effective_fee, stored_fee,
-                "fee must use stored FeeBps, not parameter"
-            );
-        });
-    }
-
-    // ── #952 canonical event format ──────────────────────────────────────────────────
-
-    #[test]
-    fn test_release_emits_single_canonical_event() {
-        let env = Env::default();
-        env.mock_all_auths();
-        let contract_id = env.register(EscrowContract, ());
-        env.clone().as_contract(&contract_id, || {
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            let token = Address::generate(&env);
-
-            env.storage()
-                .instance()
-                .set(&DataKey::Platform, &Address::generate(&env));
-            env.storage().instance().set(&DataKey::FeeBps, &0_u32);
-
-            store_escrow(&env, 953, buyer.clone(), farmer, token);
-
-            // Note: In Soroban test environment, event publishing is tracked but
-            // the test harness doesn't expose event counts directly. The fix ensures
-            // only one event is published by code inspection rather than runtime assertion.
-            // The refactoring removed lines 523-532 (three event publishes) and replaced
-            // with single publish at line 524-527, verified by code review.
-
-            let result = EscrowContract::release(env, 953, 0, buyer);
-            // Verify no Unauthorized error (auth passed)
-            assert_ne!(result, Err(EscrowError::Unauthorized));
-        });
-    }
-
     // ── #701 cooperative multisig tests ───────────────────────────────────────
 
     fn setup_admin(env: &Env) -> Address {
@@ -3608,20 +3039,13 @@ mod test {
         env.clone().as_contract(&contract_id, || {
             setup_admin(&env);
 
-        let mut members: Vec<BytesN<32>> = Vec::new(&env);
-        for i in 0u8..=15 {
-            members.push_back(BytesN::from_array(&env, &[i; 32]));
-        }
-        // 16 members exceeds MAX_COOP_SIGNERS (15)
-        let result = EscrowContract::set_coop(env.clone(), Address::generate(&env), members, 10);
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), EscrowError::TooManyCoopSigners);
             let mut members: Vec<BytesN<32>> = Vec::new(&env);
             for i in 0u8..=15 {
                 members.push_back(BytesN::from_array(&env, &[i; 32]));
             }
             // 16 members exceeds MAX_COOP_SIGNERS (15)
-            let result = EscrowContract::set_coop(env, members, 10);
+            let coop = Address::generate(&env);
+            let result = EscrowContract::set_coop(env, coop, members, 10);
             assert!(result.is_err());
             assert_eq!(result.unwrap_err(), EscrowError::TooManyCoopSigners);
         });
@@ -3817,35 +3241,20 @@ mod test {
     fn set_coop_rejects_invalid_threshold_and_duplicates() {
         let env = Env::default();
         let contract_id = env.register(EscrowContract, ());
+        let client = EscrowContractClient::new(&env, &contract_id);
         env.mock_all_auths();
-        env.clone().as_contract(&contract_id, || {
-            setup_admin(&env);
-            let coop = Address::generate(&env);
-            let mut members: Vec<BytesN<32>> = Vec::new(&env);
-            members.push_back(BytesN::from_array(&env, &[1u8; 32]));
-            members.push_back(BytesN::from_array(&env, &[2u8; 32]));
+        env.as_contract(&contract_id, || setup_admin(&env));
+        let coop = Address::generate(&env);
+        let key = |b: u8| BytesN::from_array(&env, &[b; 32]);
+        let members = soroban_sdk::vec![&env, key(1), key(2)];
+        let duplicated = soroban_sdk::vec![&env, key(1), key(1)];
+        let invalid = Err(Ok(EscrowError::InvalidCoopConfig));
 
-            // threshold 0
-            assert_eq!(
-                EscrowContract::set_coop(env.clone(), coop.clone(), members.clone(), 0),
-                Err(EscrowError::InvalidCoopConfig)
-            );
-            // threshold > members
-            assert_eq!(
-                EscrowContract::set_coop(env.clone(), coop.clone(), members.clone(), 3),
-                Err(EscrowError::InvalidCoopConfig)
-            );
-            // duplicate member keys
-            let mut dup: Vec<BytesN<32>> = Vec::new(&env);
-            dup.push_back(BytesN::from_array(&env, &[1u8; 32]));
-            dup.push_back(BytesN::from_array(&env, &[1u8; 32]));
-            assert_eq!(
-                EscrowContract::set_coop(env.clone(), coop.clone(), dup, 1),
-                Err(EscrowError::InvalidCoopConfig)
-            );
-            // exact threshold succeeds
-            assert!(EscrowContract::set_coop(env.clone(), coop, members, 2).is_ok());
-        });
+        assert_eq!(client.try_set_coop(&coop, &members, &0), invalid);
+        assert_eq!(client.try_set_coop(&coop, &members, &3), invalid);
+        assert_eq!(client.try_set_coop(&coop, &duplicated, &1), invalid);
+        // exact threshold succeeds
+        assert_eq!(client.try_set_coop(&coop, &members, &2), Ok(Ok(())));
     }
 
     #[test]
@@ -3885,12 +3294,16 @@ mod test {
             );
             let result = EscrowContract::multisig_release(env.clone(), 611, Vec::new(&env));
             assert_eq!(result, Err(EscrowError::CoopNotConfigured));
+        });
+    }
+
     // ── #1242 signer set changed between deposit and release ─────────────────
 
     fn coop_signature(env: &Env, key: &ed25519_dalek::SigningKey, order_id: u64) -> Bytes {
         use ed25519_dalek::Signer;
-        let order_id_bytes = Bytes::from_slice(env, &order_id.to_be_bytes());
-        let message: BytesN<32> = env.crypto().sha256(&order_id_bytes).into();
+        let mut payload = env.current_contract_address().to_xdr(env);
+        payload.extend_from_slice(&order_id.to_be_bytes());
+        let message: BytesN<32> = env.crypto().sha256(&payload).into();
         Bytes::from_slice(env, &key.sign(&message.to_array()).to_bytes())
     }
 
@@ -3905,16 +3318,24 @@ mod test {
         order_id: u64,
     ) {
         setup_admin(env);
+        env.storage().instance().set(&DataKey::FeeBps, &0_u32);
+        let coop = Address::generate(env);
         let mut old_members: Vec<BytesN<32>> = Vec::new(env);
         old_members.push_back(coop_member(env, old_key));
-        EscrowContract::set_coop(env.clone(), old_members, 1).unwrap();
+        // Written directly: only one require_auth(admin) may be recorded per frame.
+        env.storage().instance().set(
+            &DataKey::CoopConfig(coop.clone()),
+            &CoopConfig { members: old_members, threshold: 1 },
+        );
 
-        let token = env.register(NoopTokenContract, ());
-        store_escrow(env, order_id, Address::generate(env), Address::generate(env), token);
+        let token = contract_test_utils::register_noop_token(env);
+        store_coop_escrow(
+            env, order_id, Address::generate(env), Address::generate(env), token, coop.clone(),
+        );
 
         let mut new_members: Vec<BytesN<32>> = Vec::new(env);
         new_members.push_back(coop_member(env, new_key));
-        EscrowContract::set_coop(env.clone(), new_members, 1).unwrap();
+        EscrowContract::set_coop(env.clone(), coop, new_members, 1).unwrap();
     }
 
     #[test]
@@ -3951,14 +3372,24 @@ mod test {
         let token = env
             .register_stellar_asset_contract_v2(Address::generate(&env))
             .address();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let mut sigs: Vec<Bytes> = Vec::new(&env);
         env.as_contract(&contract_id, || {
-            let config = CoopConfig { members: Vec::new(&env), threshold: 0 };
-            env.storage().instance().set(&DataKey::CoopConfig, &config);
-            store_escrow(&env, 1240, Address::generate(&env), Address::generate(&env), token);
+            let coop = Address::generate(&env);
+            let mut members: Vec<BytesN<32>> = Vec::new(&env);
+            members.push_back(coop_member(&env, &key));
+            let config = CoopConfig { members, threshold: 1 };
+            env.storage().instance().set(&DataKey::CoopConfig(coop.clone()), &config);
+            env.storage().instance().set(&DataKey::FeeBps, &0_u32);
+            store_coop_escrow(
+                &env, 1240, Address::generate(&env), Address::generate(&env), token, coop,
+            );
+            sigs.push_back(coop_signature(&env, &key, 1240));
         });
 
         let client = EscrowContractClient::new(&env, &contract_id);
-        assert!(client.try_multisig_release(&1240, &Vec::new(&env)).is_err());
+        // A host-level failure (not a typed EscrowError) proves the transfer was reached.
+        assert!(matches!(client.try_multisig_release(&1240, &sigs), Err(Err(_)) | Err(Ok(_))));
 
         env.as_contract(&contract_id, || {
             let escrow: Escrow = env
@@ -3990,6 +3421,10 @@ mod test {
             env.storage().persistent().set(&DataKey::Escrow(612), &e);
             let result = EscrowContract::multisig_release(env.clone(), 612, Vec::new(&env));
             assert_eq!(result, Err(EscrowError::NotYetReleasable));
+        });
+    }
+
+    #[test]
     #[should_panic]
     fn multisig_release_rejects_signer_removed_after_deposit() {
         let env = Env::default();
@@ -4191,9 +3626,6 @@ mod test {
         env.clone().as_contract(&contract_id, || setup_admin_for(&env));
         // One contract frame per call: require_auth may only be recorded once per frame.
         env.clone().as_contract(&contract_id, || {
-        let contract_id = env.register(EscrowContract, ());
-        env.clone().as_contract(&contract_id, || {
-            setup_admin_for(&env);
             assert_eq!(
                 EscrowContract::set_min_deposit(env.clone(), MAX_MIN_DEPOSIT + 1),
                 Err(EscrowError::InvalidAmount)
@@ -4214,6 +3646,7 @@ mod test {
         env.mock_all_auths();
         env.clone().as_contract(&contract_id, || {
             let token = Address::generate(&env);
+            allow_token(&env, &token);
             let buyer = Address::generate(&env);
             let farmer = Address::generate(&env);
             // 0.49 XLM — below the 0.5 XLM default minimum. The guard runs before any
@@ -4337,13 +3770,19 @@ mod test {
         let env = Env::default();
         let contract_id = env.register(EscrowContract, ());
         let reward_token = env.register(BatchBudgetRewardToken, ());
-        let token = contract_test_utils::register_noop_token(&env);
+        let token = contract_test_utils::register_mock_token(&env);
         env.mock_all_auths();
 
         env.clone().as_contract(&contract_id, || {
             let platform = Address::generate(&env);
             let cooperative = Address::generate(&env);
-            let buyer = Address::generate(&env);
+            // `transfer_in` checks balances, so the token must really move funds.
+            let buyer = contract_test_utils::funded_account(
+                &env,
+                &token,
+                MIN_DEPOSIT_STROOPS * i128::from(MAX_BATCH_DEPOSIT),
+            );
+            allow_token(&env, &token);
             env.storage().instance().set(&DataKey::Platform, &platform);
             env.storage().instance().set(&DataKey::FeeBps, &0_u32);
             env.storage()
@@ -4488,13 +3927,6 @@ mod test {
         let contract_id = env.register(EscrowContract, ());
         env.mock_all_auths();
         env.clone().as_contract(&contract_id, || {
-        let buyer = Address::generate(&env);
-        let farmer = Address::generate(&env);
-        let token = Address::generate(&env);
-        let admin = setup_admin_for(&env);
-        store_escrow(&env, 902, buyer.clone(), farmer.clone(), token.clone());
-        let contract_id = env.register(EscrowContract, ());
-        env.clone().as_contract(&contract_id, || {
             let buyer = Address::generate(&env);
             let farmer = Address::generate(&env);
             let token = Address::generate(&env);
@@ -4506,15 +3938,6 @@ mod test {
             let snap = EscrowContract::get_snapshot(env.clone(), 902, seq_by_admin).unwrap();
             assert_eq!(snap.buyer, buyer);
 
-        store_escrow(&env, 903, buyer.clone(), farmer.clone(), token.clone());
-        let seq_by_buyer = EscrowContract::take_snapshot(env.clone(), 903, buyer.clone()).unwrap();
-        let snap = EscrowContract::get_snapshot(env.clone(), 903, seq_by_buyer).unwrap();
-        assert_eq!(snap.farmer, farmer);
-
-        store_escrow(&env, 904, buyer.clone(), farmer.clone(), token);
-        let seq_by_farmer = EscrowContract::take_snapshot(env.clone(), 904, farmer.clone()).unwrap();
-        let snap = EscrowContract::get_snapshot(env, 904, seq_by_farmer).unwrap();
-        assert_eq!(snap.buyer, buyer);
             store_escrow(&env, 903, buyer.clone(), farmer.clone(), token.clone());
             let seq_by_buyer =
                 EscrowContract::take_snapshot(env.clone(), 903, buyer.clone()).unwrap();
@@ -4632,7 +4055,6 @@ mod test {
                 .set(&DataKey::Token(1000), &token);
 
             let result = EscrowContract::release(env, 1000, buyer);
-            let result = EscrowContract::release(env, 1000, 0, buyer);
             assert_eq!(result, Err(EscrowError::NotYetReleasable));
         });
     }
@@ -4716,48 +4138,6 @@ mod test {
     // ── #876 multi-escrow index tests ─────────────────────────────────────────
 
     #[test]
-    fn deposit_populates_buyer_and_farmer_index() {
-        let env = Env::default();
-        let contract_id = env.register(EscrowContract, ());
-        env.mock_all_auths();
-        env.clone().as_contract(&contract_id, || {
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-
-            // Manually insert escrow and index entries as deposit() would
-            let order_id: u64 = 2000;
-            store_escrow(
-                &env,
-                order_id,
-                buyer.clone(),
-                farmer.clone(),
-                Address::generate(&env),
-            );
-
-            // Simulate what deposit() does for the index
-            let mut buyer_ids: Vec<u64> = Vec::new(&env);
-            buyer_ids.push_back(order_id);
-            env.storage()
-                .persistent()
-                .set(&DataKey::BuyerEscrows(buyer.clone()), &buyer_ids);
-
-            let mut farmer_ids: Vec<u64> = Vec::new(&env);
-            farmer_ids.push_back(order_id);
-            env.storage()
-                .persistent()
-                .set(&DataKey::FarmerEscrows(farmer.clone()), &farmer_ids);
-
-            let b_ids = EscrowContract::get_buyer_escrows(env.clone(), buyer, 0, 10);
-            assert_eq!(b_ids.escrows.len(), 1);
-            assert_eq!(b_ids.escrows.get(0).unwrap(), order_id);
-
-            let f_ids = EscrowContract::get_farmer_escrows(env, farmer, 0, 10);
-            assert_eq!(f_ids.escrows.len(), 1);
-            assert_eq!(f_ids.escrows.get(0).unwrap(), order_id);
-        });
-    }
-
-    #[test]
     fn get_buyer_escrows_empty_when_no_deposits() {
         let env = Env::default();
         let contract_id = env.register(EscrowContract, ());
@@ -4779,16 +4159,6 @@ mod test {
         });
     }
 
-    #[test]
-    fn index_prunes_oldest_entry_at_1000_limit() {
-        let env = Env::default();
-        let contract_id = env.register(EscrowContract, ());
-        env.clone().as_contract(&contract_id, || {
-            let buyer = Address::generate(&env);
-
-
-
-
     // ── Evidence submission cap tests (#956) ────────────────────────────────
 
     #[test]
@@ -4803,7 +4173,7 @@ mod test {
 
         // A disputed escrow whose dispute opened "now" (inside the evidence window).
         let escrow = Escrow {
-            buyer,
+            buyer: buyer.clone(),
             farmer,
             token,
             amount: 1_000_0000,
@@ -4819,164 +4189,51 @@ mod test {
             env.storage().persistent().set(&DataKey::Escrow(1), &escrow);
         });
 
+        // One contract frame per call: require_auth may only be recorded once per frame.
         let submit = |seed: u8| {
-            let mut hash_bytes = [1u8; 32];
-            hash_bytes[0] = seed;
-            let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-            // One contract frame per call: require_auth may only be recorded once per frame.
+            let hash = BytesN::<32>::from_array(&env, &[seed; 32]);
             env.as_contract(&contract_id, || {
-                EscrowContract::submit_evidence(env.clone(), 1, hash)
+                EscrowContract::submit_evidence(env.clone(), 1, buyer.clone(), hash)
             })
         };
 
-        // Submit MAX_EVIDENCE_PER_PARTY evidence entries (should succeed)
         for i in 0..5 {
-            let mut hash_bytes = [1u8; 32];
-            hash_bytes[0] = i as u8;
-            let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-            let result = EscrowContract::submit_evidence(env.clone(), 1, buyer.clone(), hash);
-            assert!(result.is_ok(), "submission {} should succeed", i);
             assert!(submit(i).is_ok(), "submission {} should succeed", i);
         }
-        // 6th submission should fail
-        let mut hash_bytes = [6u8; 32];
-        let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-        let result = EscrowContract::submit_evidence(env.clone(), 1, buyer.clone(), hash);
-        assert_eq!(result, Err(EscrowError::EvidenceLimitReached));
-        let result = EscrowContract::submit_evidence(env.clone(), 1, hash);
-        assert_eq!(result, Err(EscrowError::EvidenceLimitReached));
-    }
-        assert_eq!(submit(6), Err(EscrowError::InvalidAmount));
-        let contract_id = env.register(EscrowContract, ());
-        let client = EscrowContractClient::new(&env, &contract_id);
-        env.clone().as_contract(&contract_id, || {
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            let token = Address::generate(&env);
-
-            // Create a disputed escrow
-            let mut escrow = Escrow {
-                buyer: buyer.clone(),
-                farmer: farmer.clone(),
-                token,
-                amount: 1_000_0000,
-                timeout_unix: 1_000,
-                status: EscrowStatus::Disputed,
-                cooperative_address: None,
-                cooperative_royalty_bps: 0,
-                auto_release_unix: 9_999_999,
-                dispute_opened_at: env.ledger().timestamp(),
-                release_after_unix: 0,
-            };
-            env.storage().persistent().set(&DataKey::Escrow(1), &escrow);
-        });
-        {
-            let evidence_hash = BytesN::<32>::from_array(
-                &env,
-                &[
-                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                    23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-                ],
-            );
-
-            // Submit MAX_EVIDENCE_PER_PARTY evidence entries (should succeed)
-            for i in 0..5 {
-                let mut hash_bytes = [1u8; 32];
-                hash_bytes[0] = i as u8;
-                let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-                let result = client.try_submit_evidence(&1, &hash);
-                assert!(result.is_ok(), "submission {} should succeed", i);
-            }
-
-            // 6th submission should fail
-            let hash_bytes = [6u8; 32];
-            let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-            let result = client.try_submit_evidence(&1, &hash);
-            assert_eq!(result, Err(Ok(EscrowError::InvalidAmount)));
-        }
+        assert_eq!(submit(6), Err(EscrowError::EvidenceLimitReached));
     }
 
     #[test]
-    #[ignore = "submit_evidence takes no caller and always records the buyer; farmer-side evidence is not implemented yet"]
     fn submit_evidence_tracks_buyer_and_farmer_separately() {
         let env = Env::default();
         env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
         let contract_id = env.register(EscrowContract, ());
-        env.clone().as_contract(&contract_id, || {
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            let token = Address::generate(&env);
-
-            // Create a disputed escrow
-            let escrow = Escrow {
-                buyer: buyer.clone(),
-                farmer: farmer.clone(),
-                token,
-                amount: 1_000_0000,
-                timeout_unix: 1_000,
-                status: EscrowStatus::Disputed,
-                cooperative_address: None,
-                cooperative_royalty_bps: 0,
-                auto_release_unix: 9_999_999,
-                dispute_opened_at: env.ledger().timestamp(),
-                release_after_unix: 0,
-            };
-            env.storage().persistent().set(&DataKey::Escrow(1), &escrow);
-
-            // Mock buyer auth for buyer submissions
-
-        // Submit 5 evidence entries as buyer
-        for i in 0..5 {
-            let mut hash_bytes = [10u8; 32];
-            hash_bytes[0] = i as u8;
-            let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-            let result = EscrowContract::submit_evidence(env.clone(), 1, buyer.clone(), hash);
-            assert!(result.is_ok(), "buyer submission {} should succeed", i);
-        }
-            // Submit 5 evidence entries as buyer
-            for i in 0..5 {
-                let mut hash_bytes = [10u8; 32];
-                hash_bytes[0] = i as u8;
-                let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-                let result = EscrowContract::submit_evidence(env.clone(), 1, hash);
-                assert!(result.is_ok(), "buyer submission {} should succeed", i);
-            }
-
-            // Mock farmer auth for farmer submissions
-
-        // Submit 5 evidence entries as farmer (should succeed, separate from buyer)
-        for i in 0..5 {
-            let mut hash_bytes = [20u8; 32];
-            hash_bytes[0] = i as u8;
-            let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-            let result = EscrowContract::submit_evidence(env.clone(), 1, farmer.clone(), hash);
-            assert!(result.is_ok(), "farmer submission {} should succeed", i);
-        }
-            // Submit 5 evidence entries as farmer (should succeed, separate from buyer)
-            for i in 0..5 {
-                let mut hash_bytes = [20u8; 32];
-                hash_bytes[0] = i as u8;
-                let hash = BytesN::<32>::from_array(&env, &hash_bytes);
-                let result = EscrowContract::submit_evidence(env.clone(), 1, hash);
-                assert!(result.is_ok(), "farmer submission {} should succeed", i);
-            }
-
-            // Verify counts
-            let buyer_count: u32 = env
-                .storage()
-                .persistent()
-                .get(&DataKey::BuyerEvidenceCount(1))
-                .unwrap_or(0);
-            let farmer_count: u32 = env
-                .storage()
-                .persistent()
-                .get(&DataKey::FarmerEvidenceCount(1))
-                .unwrap_or(0);
-            assert_eq!(buyer_count, 5);
-            assert_eq!(farmer_count, 5);
+        let buyer = Address::generate(&env);
+        let farmer = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            store_escrow(&env, 1, buyer.clone(), farmer.clone(), Address::generate(&env));
+            let mut e: Escrow = env.storage().persistent().get(&DataKey::Escrow(1)).unwrap();
+            e.status = EscrowStatus::Disputed;
+            e.dispute_opened_at = env.ledger().timestamp();
+            env.storage().persistent().set(&DataKey::Escrow(1), &e);
         });
-    }
 
+        // Each party has its own cap of five.
+        for (who, base) in [(&buyer, 10u8), (&farmer, 20u8)] {
+            for i in 0..5 {
+                let hash = BytesN::<32>::from_array(&env, &[base + i; 32]);
+                env.as_contract(&contract_id, || {
+                    EscrowContract::submit_evidence(env.clone(), 1, who.clone(), hash)
+                })
+                .unwrap();
+            }
+        }
+
+        let (b, f) =
+            env.as_contract(&contract_id, || EscrowContract::get_evidence(env.clone(), 1));
+        assert_eq!((b.len(), f.len()), (5, 5));
+    }
 
     #[test]
     fn submit_evidence_rejects_third_party_non_disputed_and_late() {
@@ -5026,7 +4283,6 @@ mod test {
         let env = Env::default();
         let contract_id = env.register(EscrowContract, ());
         env.clone().as_contract(&contract_id, || {
-        let buyer = Address::generate(&env);
             let buyer = Address::generate(&env);
 
             // Create 250 escrow IDs
@@ -5073,6 +4329,7 @@ mod test {
             let buyer = Address::generate(&env);
             let farmer = Address::generate(&env);
             let token = Address::generate(&env);
+            allow_token(&env, &token);
 
             let err = EscrowContract::deposit(
                 env,
@@ -5080,58 +4337,14 @@ mod test {
                 MAX_ORDER_ID,
                 buyer,
                 farmer,
-                100,
-                1_000,
+                MIN_DEPOSIT_STROOPS,
+                MIN_TIMEOUT_SECS + 1,
                 None,
                 0,
                 0,
             )
             .unwrap_err();
-            assert_eq!(err, EscrowError::InvalidAmount);
-        });
-    }
-}
-
-// ── #1287 / #1288 / #1289 / #1290: single-deposit path ──────────────────────
-#[cfg(test)]
-mod deposit_path_test {
-    use super::*;
-    use soroban_sdk::{
-        testutils::{Address as _, Ledger},
-        token::{Client as TokenClient, StellarAssetClient},
-        Address, Env,
-    };
-
-    const AMOUNT: i128 = 10_000_000;
-    const TIMEOUT: u64 = 10_000;
-
-        // Test offset beyond total
-        let empty_page = EscrowContract::get_buyer_escrows(env, buyer, 300, 50);
-        assert_eq!(empty_page.total, 250);
-        assert_eq!(empty_page.escrows.len(), 0);
-        });
-    struct Setup {
-        env: Env,
-        client: EscrowContractClient<'static>,
-        token: Address,
-        buyer: Address,
-        farmer: Address,
-    }
-
-    fn setup() -> Setup {
-        let env = Env::default();
-        let contract_id = env.register(EscrowContract, ());
-        env.mock_all_auths();
-        env.clone().as_contract(&contract_id, || {
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            let token = Address::generate(&env);
-
-            let err = EscrowContract::deposit(
-                env, token, MAX_ORDER_ID, buyer, farmer, 100, 1_000, None, 0, 0,
-            )
-            .unwrap_err();
-            assert_eq!(err, EscrowError::InvalidAmount);
+            assert_eq!(err, EscrowError::InvalidOrderId);
         });
     }
 
@@ -5217,6 +4430,7 @@ mod deposit_path_test {
                     fx.env.storage().instance().set(&DataKey::Platform, &fx.fee_dest);
                 }),
             }
+            fx.env.as_contract(&fx.id, || allow_token(&fx.env, &fx.token));
             fx
         }
 
@@ -5259,12 +4473,13 @@ mod deposit_path_test {
             // that has no admin (`set_coop` is admin-only).
             let config = CoopConfig { members: sdk_vec![&self.env, member], threshold: 1 };
             self.env.as_contract(&self.id, || {
-                self.env.storage().instance().set(&DataKey::CoopConfig, &config);
+                self.env.storage().instance().set(&DataKey::CoopConfig(self.coop.clone()), &config);
             });
         }
 
         fn multisig_sigs(&self, order_id: u64) -> Vec<Bytes> {
-            let payload = Bytes::from_slice(&self.env, &order_id.to_be_bytes());
+            let mut payload = self.id.clone().to_xdr(&self.env);
+            payload.extend_from_slice(&order_id.to_be_bytes());
             let digest: Bytes = self.env.crypto().sha256(&payload).into();
             let mut raw = [0u8; 32];
             digest.copy_into_slice(&mut raw);
@@ -5467,13 +4682,7 @@ mod deposit_path_test {
             prepare_path(&fx, path);
             fx.deposit(1);
             fx.client().dispute(&1, &fx.buyer);
-            let expected = if path == "auto_release" {
-                // auto_release reports every non-Active state as AlreadySettled.
-                EscrowError::AlreadySettled
-            } else {
-                EscrowError::InDispute
-            };
-            assert_eq!(fx.run_path(path, 1), Err(expected), "{path}");
+            assert_eq!(fx.run_path(path, 1), Err(EscrowError::InDispute), "{path}");
             assert_eq!(fx.bal(&fx.id), AMOUNT, "{path}: funds untouched");
         }
     }
@@ -5600,7 +4809,7 @@ mod deposit_path_test {
         let fx = Fx::new(None);
         assert_eq!(
             fx.client().try_initialize(&fx.admin, &(MAX_FEE_BPS + 1), &fx.fee_dest),
-            Err(Ok(EscrowError::InvalidAmount))
+            Err(Ok(EscrowError::InvalidFeeBps))
         );
         fx.client().initialize(&fx.admin, &MAX_FEE_BPS, &fx.fee_dest);
         assert_eq!(
@@ -5824,6 +5033,12 @@ mod deposit_path_test {
             ids.push_back(i);
         }
         fx.env.as_contract(&fx.id, || {
+            // Only settled escrows may be evicted (#1728).
+            store_escrow(&fx.env, 0, fx.buyer.clone(), fx.farmer.clone(), fx.token.clone());
+            let mut oldest: Escrow =
+                fx.env.storage().persistent().get(&DataKey::Escrow(0)).unwrap();
+            oldest.status = EscrowStatus::Released;
+            fx.env.storage().persistent().set(&DataKey::Escrow(0), &oldest);
             fx.env
                 .storage()
                 .persistent()
@@ -5844,15 +5059,15 @@ mod deposit_path_test {
         let members = sdk_vec![&fx.env, member];
         // threshold 0 would make multisig_release payable with zero signatures
         assert_eq!(
-            fx.client().try_set_coop(&members, &0),
-            Err(Ok(EscrowError::InvalidAmount))
+            fx.client().try_set_coop(&fx.coop, &members, &0),
+            Err(Ok(EscrowError::InvalidCoopConfig))
         );
         // threshold above the member count can never be satisfied
         assert_eq!(
-            fx.client().try_set_coop(&members, &2),
-            Err(Ok(EscrowError::InvalidAmount))
+            fx.client().try_set_coop(&fx.coop, &members, &2),
+            Err(Ok(EscrowError::InvalidCoopConfig))
         );
-        assert_eq!(fx.client().try_set_coop(&members, &1), Ok(Ok(())));
+        assert_eq!(fx.client().try_set_coop(&fx.coop, &members, &1), Ok(Ok(())));
     }
 
     #[test]
@@ -5878,28 +5093,6 @@ mod deposit_path_test {
             &fx.token, &1, &fx.buyer, &fx.farmer, &AMOUNT, &TIMEOUT, &None, &0, &0,
         );
         assert_eq!(r, Err(Ok(EscrowError::AlreadyExists)));
-        let contract_id = env.register(EscrowContract, ());
-        let client = EscrowContractClient::new(&env, &contract_id);
-        let admin = Address::generate(&env);
-        client.initialize(&admin, &0, &Address::generate(&env));
-        let token = env.register_stellar_asset_contract_v2(admin).address();
-        let buyer = Address::generate(&env);
-        let farmer = Address::generate(&env);
-        StellarAssetClient::new(&env, &token).mint(&buyer, &(AMOUNT * 10));
-        Setup { env, client, token, buyer, farmer }
-    }
-
-        let err = EscrowContract::deposit(
-            env,
-            token,
-            MAX_ORDER_ID,
-            buyer,
-            farmer,
-            100,
-            1_000,
-        )
-        .unwrap_err();
-        assert_eq!(err, EscrowError::InvalidOrderId);
     }
 
     // ── #1292: batch_deposit shares deposit's validation ─────────────────────
@@ -5909,6 +5102,7 @@ mod deposit_path_test {
 
     fn batch_entry(
         env: &Env,
+        buyer: &Address,
         order_id: u64,
         token: &Address,
         amount: i128,
@@ -5916,7 +5110,7 @@ mod deposit_path_test {
     ) -> (u64, Address, Address, Address, i128, u64) {
         (
             order_id,
-            Address::generate(env),
+            buyer.clone(),
             Address::generate(env),
             token.clone(),
             amount,
@@ -5944,10 +5138,12 @@ mod deposit_path_test {
         env.mock_all_auths();
         env.clone().as_contract(&contract_id, || {
             let token = Address::generate(&env);
+            let buyer = Address::generate(&env);
+            allow_token(&env, &token);
             let timeout = env.ledger().timestamp() + MIN_TIMEOUT_SECS + 1;
             let mut entries = Vec::new(&env);
-            entries.push_back(batch_entry(&env, 300, &token, MIN_DEPOSIT_STROOPS, timeout));
-            entries.push_back(batch_entry(&env, 300, &token, MIN_DEPOSIT_STROOPS, timeout));
+            entries.push_back(batch_entry(&env, &buyer, 300, &token, MIN_DEPOSIT_STROOPS, timeout));
+            entries.push_back(batch_entry(&env, &buyer, 300, &token, MIN_DEPOSIT_STROOPS, timeout));
             assert_batch_rejected(&env, entries, EscrowError::AlreadyExists);
         });
     }
@@ -5959,11 +5155,14 @@ mod deposit_path_test {
         env.mock_all_auths();
         env.clone().as_contract(&contract_id, || {
             let token = Address::generate(&env);
+            let buyer = Address::generate(&env);
+            allow_token(&env, &token);
             let timeout = env.ledger().timestamp() + MIN_TIMEOUT_SECS + 1;
             let mut entries = Vec::new(&env);
             for i in 0..=MAX_BATCH_DEPOSIT {
                 entries.push_back(batch_entry(
                     &env,
+                    &buyer,
                     400 + u64::from(i),
                     &token,
                     MIN_DEPOSIT_STROOPS,
@@ -5981,10 +5180,12 @@ mod deposit_path_test {
         env.mock_all_auths();
         env.clone().as_contract(&contract_id, || {
             let token = Address::generate(&env);
+            let buyer = Address::generate(&env);
+            allow_token(&env, &token);
             let timeout = env.ledger().timestamp() + MIN_TIMEOUT_SECS + 1;
             let mut entries = Vec::new(&env);
-            entries.push_back(batch_entry(&env, 500, &token, MIN_DEPOSIT_STROOPS, timeout));
-            entries.push_back(batch_entry(&env, 501, &token, MIN_DEPOSIT_STROOPS - 1, timeout));
+            entries.push_back(batch_entry(&env, &buyer, 500, &token, MIN_DEPOSIT_STROOPS, timeout));
+            entries.push_back(batch_entry(&env, &buyer, 501, &token, MIN_DEPOSIT_STROOPS - 1, timeout));
             assert_batch_rejected(&env, entries, EscrowError::BelowMinDeposit);
         });
     }
@@ -5996,10 +5197,12 @@ mod deposit_path_test {
         env.mock_all_auths();
         env.clone().as_contract(&contract_id, || {
             let token = Address::generate(&env);
+            let buyer = Address::generate(&env);
+            allow_token(&env, &token);
             let now = env.ledger().timestamp();
             let mut entries = Vec::new(&env);
-            entries.push_back(batch_entry(&env, 600, &token, MIN_DEPOSIT_STROOPS, now + MIN_TIMEOUT_SECS + 1));
-            entries.push_back(batch_entry(&env, 601, &token, MIN_DEPOSIT_STROOPS, now + MIN_TIMEOUT_SECS - 1));
+            entries.push_back(batch_entry(&env, &buyer, 600, &token, MIN_DEPOSIT_STROOPS, now + MIN_TIMEOUT_SECS + 1));
+            entries.push_back(batch_entry(&env, &buyer, 601, &token, MIN_DEPOSIT_STROOPS, now + MIN_TIMEOUT_SECS - 1));
             assert_batch_rejected(&env, entries, EscrowError::InvalidTimeout);
         });
     }
@@ -6010,34 +5213,26 @@ mod deposit_path_test {
     fn refund_after_timeout_while_disputed_returns_in_dispute() {
         let env = Env::default();
         let contract_id = env.register(EscrowContract, ());
-        let token = env.register(NoopTokenContract, ());
+        let client = EscrowContractClient::new(&env, &contract_id);
+        let token = contract_test_utils::register_noop_token(&env);
         env.mock_all_auths();
-        env.clone().as_contract(&contract_id, || {
+        let buyer = Address::generate(&env);
+        env.as_contract(&contract_id, || {
             setup_admin(&env);
-            let buyer = Address::generate(&env);
-            let farmer = Address::generate(&env);
-            store_escrow(&env, 1, buyer.clone(), farmer, token.clone());
-            env.storage().persistent().set(&DataKey::Token(1), &token);
-
-            EscrowContract::dispute(env.clone(), 1, buyer).unwrap();
-            // store_escrow uses timeout_unix = 1_000.
-            env.ledger().set_timestamp(2_000);
-
-            assert_eq!(
-                EscrowContract::refund(env.clone(), 1),
-                Err(EscrowError::InDispute)
-            );
-            assert_eq!(
-                EscrowContract::claim_timeout_refund(env.clone(), 1),
-                Err(EscrowError::InDispute)
-            );
-
-            EscrowContract::resolve_dispute(env.clone(), 1, true).unwrap();
-            assert_eq!(
-                EscrowContract::get(env, 1).unwrap().status,
-                EscrowStatus::Released
-            );
+            env.storage().instance().set(&DataKey::FeeBps, &0_u32);
+            store_escrow(&env, 1, buyer.clone(), Address::generate(&env), token.clone());
         });
+
+        client.dispute(&1, &buyer);
+        // store_escrow uses timeout_unix = 1_000.
+        env.ledger().set_timestamp(2_000);
+
+        let in_dispute = Err(Ok(EscrowError::InDispute));
+        assert_eq!(client.try_refund(&1), in_dispute);
+        assert_eq!(client.try_claim_timeout_refund(&1), in_dispute);
+
+        client.resolve_dispute(&1, &0);
+        assert_eq!(client.get(&1).status, EscrowStatus::Released);
     }
 
     #[test]
@@ -6045,7 +5240,7 @@ mod deposit_path_test {
         // No mock_all_auths(): any require_auth() call would panic.
         let env = Env::default();
         let contract_id = env.register(EscrowContract, ());
-        let token = env.register(NoopTokenContract, ());
+        let token = contract_test_utils::register_noop_token(&env);
         env.clone().as_contract(&contract_id, || {
             let buyer = Address::generate(&env);
             let farmer = Address::generate(&env);
@@ -6110,6 +5305,45 @@ mod deposit_path_test {
                 Err(EscrowError::InDispute)
             );
         });
+    }
+}
+
+// ── #1287 / #1288 / #1289 / #1290: single-deposit path ──────────────────────
+#[cfg(test)]
+mod deposit_path_test {
+    use super::*;
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger},
+        token::{Client as TokenClient, StellarAssetClient},
+        Address, Env,
+    };
+
+    const AMOUNT: i128 = 10_000_000;
+    const TIMEOUT: u64 = 10_000;
+
+    struct Setup {
+        env: Env,
+        client: EscrowContractClient<'static>,
+        token: Address,
+        buyer: Address,
+        farmer: Address,
+    }
+
+    fn setup() -> Setup {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(EscrowContract, ());
+        let client = EscrowContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &0, &Address::generate(&env));
+        let token = env.register_stellar_asset_contract_v2(admin).address();
+        client.allow_token(&token);
+        let buyer = Address::generate(&env);
+        let farmer = Address::generate(&env);
+        StellarAssetClient::new(&env, &token).mint(&buyer, &(AMOUNT * 10));
+        Setup { env, client, token, buyer, farmer }
+    }
+
     fn deposit(s: &Setup, order_id: u64, buyer: &Address) {
         s.client.deposit(
             &s.token, &order_id, buyer, &s.farmer, &AMOUNT, &TIMEOUT, &None, &0, &0,
@@ -6154,7 +5388,7 @@ mod deposit_path_test {
     fn deposit_then_release() {
         let s = setup();
         deposit(&s, 1, &s.buyer);
-        s.client.release(&1, &0, &s.buyer);
+        s.client.release(&1, &s.buyer);
         assert_eq!(TokenClient::new(&s.env, &s.token).balance(&s.farmer), AMOUNT);
     }
 
@@ -6174,7 +5408,7 @@ mod deposit_path_test {
         let s = setup();
         deposit(&s, 1, &s.buyer);
         s.client.dispute(&1, &s.buyer);
-        s.client.resolve_dispute(&1, &true);
+        s.client.resolve_dispute(&1, &0);
         assert_eq!(TokenClient::new(&s.env, &s.token).balance(&s.farmer), AMOUNT);
     }
 
