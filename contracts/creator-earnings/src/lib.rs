@@ -42,6 +42,7 @@ use soroban_sdk::{
     Env, Vec,
 };
 use fm_math::compute_fee as fm_compute_fee;
+use fm_math::{MAX_FEE_BPS, TTL_MAX, TTL_MIN};
 
 /// Maximum number of entries accepted by `batch_credit` in a single call —
 /// keeps the transaction under Stellar's operation limit.
@@ -143,6 +144,26 @@ impl CreatorEarningsContract {
             / 10_000
     }
 
+    /// Extend the TTL of the contract's instance storage so configuration and
+    /// pause state are never archived. Called at the start of every
+    /// state-changing entrypoint.
+    fn bump_instance(env: &Env) {
+        env.storage().instance().extend_ttl(TTL_MIN, TTL_MAX);
+    }
+
+    /// Extend the TTL of a persistent balance entry. Called around every
+    /// read-modify-write of `DataKey::Balance` so an idle creator's balance is
+    /// never archived (which would make `balance()` read 0 and a later credit
+    /// overwrite the archived value).
+    fn bump_balance(env: &Env, key: &DataKey) {
+        env.storage().persistent().extend_ttl(key, TTL_MIN, TTL_MAX);
+    }
+
+    /// Extend the TTL of a persistent lifetime-earnings entry.
+    fn bump_lifetime(env: &Env, key: &DataKey) {
+        env.storage().persistent().extend_ttl(key, TTL_MIN, TTL_MAX);
+    }
+
     /// One-time initialization of the platform administrator.
     pub fn init(env: Env, platform: Address) -> Result<(), EarningsError> {
         if env.storage().instance().has(&DataKey::Initialized) {
@@ -151,11 +172,13 @@ impl CreatorEarningsContract {
         platform.require_auth();
         env.storage().instance().set(&DataKey::Platform, &platform);
         env.storage().instance().set(&DataKey::Initialized, &true);
+        Self::bump_instance(&env);
         Ok(())
     }
 
     /// Current platform proposes a replacement platform address.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let platform: Address = env
             .storage()
             .instance()
@@ -177,6 +200,7 @@ impl CreatorEarningsContract {
 
     /// Proposed platform accepts the transfer before its seven-day expiry.
     pub fn accept_admin(env: Env) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let pending: Address = env
             .storage()
             .instance()
@@ -203,6 +227,7 @@ impl CreatorEarningsContract {
     /// Admin-only: set the authorized caller permitted to invoke `credit()`
     /// (typically the escrow contract). Gated by the current platform address. (#959)
     pub fn set_authorized_caller(env: Env, authorized_caller: Address) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let platform: Address = env
             .storage()
             .instance()
@@ -219,6 +244,7 @@ impl CreatorEarningsContract {
     /// When paused, credit() and claim() return Paused error.
     /// balance() continues to work.
     pub fn set_paused(env: Env, paused: bool) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let platform: Address = env
             .storage()
             .instance()
@@ -234,6 +260,11 @@ impl CreatorEarningsContract {
     /// The caller must have already transferred `amount` tokens to this contract
     /// address before calling. (#959, #960)
     ///
+    /// `fee_bps` is capped at `MAX_FEE_BPS` (500 bps = 5 %), matching escrow's
+    /// own ceiling; values above the cap return `EarningsError::InvalidFeeBps`.
+    /// This is defence in depth against a misconfigured or compromised
+    /// authorized caller routing a farmer's payout to the platform. (#1802)
+    ///
     /// Returns `(farmer_amount, fee_amount)` for the caller's convenience.
     /// Emits a `credit` event on success.
     pub fn credit(
@@ -242,6 +273,7 @@ impl CreatorEarningsContract {
         amount: i128,
         fee_bps: u32,
     ) -> Result<(i128, i128), EarningsError> {
+        Self::bump_instance(&env);
         let paused: bool = env
             .storage()
             .instance()
@@ -260,7 +292,7 @@ impl CreatorEarningsContract {
         if amount <= 0 {
             return Err(EarningsError::InvalidAmount);
         }
-        if fee_bps > 10_000 {
+        if fee_bps > MAX_FEE_BPS {
             return Err(EarningsError::InvalidFeeBps);
         }
 
@@ -286,16 +318,19 @@ impl CreatorEarningsContract {
         env.storage()
             .persistent()
             .set(&key, &(prev + farmer_amount));
+        Self::bump_balance(&env, &key);
 
         // Accumulate lifetime earnings (independent of claimable balance, never reset).
         let lifetime_key = DataKey::LifetimeEarned(creator.clone());
         let lifetime_prev: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
         env.storage().persistent().set(&lifetime_key, &(lifetime_prev + farmer_amount));
+        Self::bump_lifetime(&env, &lifetime_key);
 
         // Accumulate the platform's claimable fee balance.
         let platform_key = DataKey::Balance(platform);
         let platform_prev: i128 = env.storage().persistent().get(&platform_key).unwrap_or(0);
         env.storage().persistent().set(&platform_key, &(platform_prev + fee_amount));
+        Self::bump_balance(&env, &platform_key);
 
         // Emit credit event.
         env.events().publish(
@@ -309,13 +344,15 @@ impl CreatorEarningsContract {
     /// Batch credit multiple (creator, amount, fee_bps) tuples in a single call.
     /// - At most `MAX_BATCH_CREDIT` (20) entries are accepted; otherwise
     ///   `EarningsError::BatchTooLarge`.
-    /// - Each credit is independent: a failing one emits
+    /// - Each credit is independent: a failing one (including one whose
+    ///   `fee_bps` exceeds `MAX_FEE_BPS`) emits
     ///   ("earnings", "batch_credit_error", creator) and the batch continues.
     /// - Returns one `(creator, succeeded)` pair per input entry, in order.
     pub fn batch_credit(
         env: Env,
         entries: Vec<(Address, i128, u32)>,
     ) -> Result<Vec<(Address, bool)>, EarningsError> {
+        Self::bump_instance(&env);
         if entries.len() > MAX_BATCH_CREDIT as usize {
             return Err(EarningsError::BatchTooLarge);
         }
@@ -348,6 +385,7 @@ impl CreatorEarningsContract {
         creator: Address,
         token: Address,
     ) -> Result<i128, EarningsError> {
+        Self::bump_instance(&env);
         let paused: bool = env
             .storage()
             .instance()
@@ -370,6 +408,7 @@ impl CreatorEarningsContract {
         // atomic, so if the transfer fails (token paused/frozen, insufficient
         // contract balance) this write is reverted with the rest of the call.
         env.storage().persistent().set(&key, &0_i128);
+        Self::bump_balance(&env, &key);
 
         token::Client::new(&env, &token).transfer(
             &env.current_contract_address(),
@@ -429,6 +468,7 @@ impl CreatorEarningsContract {
     /// Only the current platform address can upgrade the contract.
     /// `new_wasm_hash` must not be all zeros.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let platform: Address = env.storage()
             .instance()
             .get(&DataKey::Platform)
@@ -579,6 +619,81 @@ mod test {
         let creator = Address::generate(&env);
         let result = credit(&env, &contract_id, creator, 1_000, 10_001);
         assert_eq!(result, Err(EarningsError::InvalidFeeBps));
+    }
+
+    // ── #1802: platform fee cap matches escrow ───────────────────────────────
+
+    #[test]
+    fn credit_fee_bps_at_cap_succeeds() {
+        let (env, _, contract_id) = setup();
+        let (env, _, _, _) = setup();
+        let creator = Address::generate(&env);
+        let result = credit(&env, &contract_id, creator.clone(), 1_000, MAX_FEE_BPS);
+        assert_eq!(result, Ok((950, 50)));
+        assert_eq!(balance(&env, &contract_id, creator), 950);
+    }
+
+    #[test]
+    fn credit_fee_bps_over_cap_returns_invalid_fee_bps() {
+        let (env, _, contract_id) = setup();
+        let (env, _, _, _) = setup();
+        let creator = Address::generate(&env);
+        let result = credit(&env, &contract_id, creator, 1_000, MAX_FEE_BPS + 1);
+        assert_eq!(result, Err(EarningsError::InvalidFeeBps));
+    }
+
+    #[test]
+    fn batch_credit_over_cap_entry_fails_others_apply() {
+        let (env, _, contract_id) = setup();
+        let (env, _, _, _) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        let charlie = Address::generate(&env);
+
+        let mut entries: Vec<(Address, i128, u32)> = Vec::new(&env);
+        entries.push_back((alice.clone(), 1_000, 0));
+        entries.push_back((bob.clone(), 1_000, MAX_FEE_BPS + 1)); // over cap
+        entries.push_back((charlie.clone(), 1_000, MAX_FEE_BPS));
+
+        let results = env.as_contract(&contract_id, || {
+            CreatorEarningsContract::batch_credit(env.clone(), entries)
+        }).unwrap();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results.get(0), (alice.clone(), true));
+        assert_eq!(results.get(1), (bob.clone(), false));
+        assert_eq!(results.get(2), (charlie.clone(), true));
+
+        assert_eq!(balance(&env, &contract_id, alice), 1_000);
+        assert_eq!(balance(&env, &contract_id, bob), 0);
+        assert_eq!(balance(&env, &contract_id, charlie), 950);
+    }
+
+    // ── #1803: TTL extension ─────────────────────────────────────────────────
+
+    #[test]
+    fn balance_survives_ttl_window_and_bump() {
+        let (env, _, contract_id) = setup();
+        let (env, _, _, _) = setup();
+        let creator = Address::generate(&env);
+
+        credit(&env, &contract_id, creator.clone(), 1_000, 0).unwrap();
+        assert_eq!(balance(&env, &contract_id, creator.clone()), 1_000);
+
+        // Advance the ledger past TTL_MIN so the entry would be archived
+        // without the bump performed by the next credit.
+        env.ledger().with_mut(|li| {
+            li.sequence_number = li.sequence_number.saturating_add(TTL_MIN + 1);
+        });
+
+        credit(&env, &contract_id, creator.clone(), 500, 0).unwrap();
+        assert_eq!(balance(&env, &contract_id, creator.clone()), 1_500);
+        assert_eq!(
+            env.as_contract(&contract_id, || {
+                CreatorEarningsContract::lifetime_earned(env.clone(), creator.clone())
+            }),
+            1_500
+        );
     }
 
     #[test]
