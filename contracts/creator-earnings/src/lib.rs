@@ -477,23 +477,21 @@ impl CreatorEarningsContract {
 mod test {
     use super::*;
     use soroban_sdk::{testutils::Address as _, Address, Env};
+    use test_utils::{advance_ledgers, advance_time, create_sac_token, fund, setup_env};
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
+    /// Shared env setup: mock auths, register the contract, init the platform
+    /// and configure an authorized caller.
     fn setup() -> (Env, Address, Address, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
+        let env = setup_env();
         let platform = Address::generate(&env);
-        let contract_id = env.register(CreatorEarningsContract, ());
-        env.as_contract(&contract_id, || {
-            CreatorEarningsContract::init(env.clone(), platform.clone())
-        });
         let authorized_caller = Address::generate(&env);
         let contract_id = env.register(CreatorEarningsContract, ());
-        CreatorEarningsContract::init(env.clone(), platform.clone(), authorized_caller.clone());
-        (env, platform, contract_id, authorized_caller)
         CreatorEarningsContract::init(env.clone(), platform.clone()).unwrap();
-        (env, platform, contract_id)
+        CreatorEarningsContract::set_authorized_caller(env.clone(), authorized_caller.clone())
+            .unwrap();
+        (env, platform, contract_id, authorized_caller)
     }
 
     fn credit(
@@ -537,13 +535,11 @@ mod test {
 
     #[test]
     fn claim_failed_transfer_keeps_balance() {
-        let env = Env::default();
-        env.mock_all_auths();
+        let env = setup_env();
         let contract_id = env.register(CreatorEarningsContract, ());
         // Real SAC; the contract holds 0 tokens, so the claim transfer fails.
-        let token = env
-            .register_stellar_asset_contract_v2(Address::generate(&env))
-            .address();
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
         let creator = Address::generate(&env);
         seed_balance(&env, &contract_id, creator.clone(), 500);
 
@@ -552,12 +548,42 @@ mod test {
         assert_eq!(balance(&env, &contract_id, creator), 500);
     }
 
+    // ── shared test-utils helpers ────────────────────────────────────────────
+
+    #[test]
+    fn claim_transfers_funded_balance_via_sac() {
+        let (env, _, contract_id, _) = setup();
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
+        let creator = Address::generate(&env);
+
+        credit(&env, &contract_id, creator.clone(), 1_000, 0).unwrap();
+        // Fund the earnings contract so the claim transfer can succeed.
+        fund(&env, &token, &contract_id, 1_000);
+
+        let claimed = claim(&env, &contract_id, creator.clone(), token.clone()).unwrap();
+        assert_eq!(claimed, 1_000);
+        assert_eq!(balance(&env, &contract_id, creator), 0);
+    }
+
+    #[test]
+    fn advance_time_and_ledgers_helpers_work() {
+        let env = setup_env();
+        let start_ts = env.ledger().timestamp();
+        let start_seq = env.ledger().sequence();
+
+        advance_time(&env, 60);
+        assert_eq!(env.ledger().timestamp(), start_ts + 60);
+
+        advance_ledgers(&env, 5);
+        assert_eq!(env.ledger().sequence(), start_seq + 5);
+    }
+
     // ── unit tests ───────────────────────────────────────────────────────────
 
     #[test]
     fn credit_zero_amount_returns_invalid_amount() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
         let result = credit(&env, &contract_id, creator, 0, 250);
         assert_eq!(result, Err(EarningsError::InvalidAmount));
@@ -565,8 +591,7 @@ mod test {
 
     #[test]
     fn credit_negative_amount_returns_invalid_amount() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
         let result = credit(&env, &contract_id, creator, -1, 250);
         assert_eq!(result, Err(EarningsError::InvalidAmount));
@@ -574,8 +599,7 @@ mod test {
 
     #[test]
     fn credit_fee_bps_over_10000_returns_invalid_fee_bps() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
         let result = credit(&env, &contract_id, creator, 1_000, 10_001);
         assert_eq!(result, Err(EarningsError::InvalidFeeBps));
@@ -583,8 +607,7 @@ mod test {
 
     #[test]
     fn credit_accumulates_balance() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
         credit(&env, &contract_id, creator.clone(), 1_000, 0).unwrap();
         credit(&env, &contract_id, creator.clone(), 500, 0).unwrap();
@@ -593,18 +616,17 @@ mod test {
 
     #[test]
     fn claim_zero_balance_returns_zero_balance_error() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
-        let token = Address::generate(&env);
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
         let result = claim(&env, &contract_id, creator, token);
         assert_eq!(result, Err(EarningsError::ZeroBalance));
     }
 
     #[test]
     fn balance_unknown_creator_returns_zero() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let stranger = Address::generate(&env);
         assert_eq!(balance(&env, &contract_id, stranger), 0);
     }
@@ -632,11 +654,7 @@ mod test {
             (10_000, 9_999),
         ];
 
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         for &(amount, fee_bps) in cases {
             let creator = Address::generate(&env);
@@ -657,11 +675,7 @@ mod test {
         let amounts: &[i128] = &[1, 100, 999, 1_000_000, i128::MAX / 10_000];
         let fee_bps_vals: &[u32] = &[0, 1, 250, 5_000, 9_999, 10_000];
 
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         for &amount in amounts {
             for &fee_bps in fee_bps_vals {
@@ -678,11 +692,7 @@ mod test {
     fn prop_invalid_fee_bps_always_rejected() {
         let invalid_bps: &[u32] = &[10_001, 10_002, 20_000, u32::MAX];
 
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         for &fee_bps in invalid_bps {
             let creator = Address::generate(&env);
@@ -700,11 +710,7 @@ mod test {
     fn prop_invalid_amount_always_rejected() {
         let invalid_amounts: &[i128] = &[0, -1, -1_000, i128::MIN];
 
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         for &amount in invalid_amounts {
             let creator = Address::generate(&env);
@@ -724,11 +730,7 @@ mod test {
         // We test the balance-reset logic without a real token transfer by
         // directly manipulating storage (mirrors how the escrow sibling tests
         // work) and then verifying the error path.
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         let creator = Address::generate(&env);
 
@@ -744,7 +746,8 @@ mod test {
         assert_eq!(balance(&env, &contract_id, creator.clone()), 0);
 
         // I6 — second claim must fail.
-        let token = Address::generate(&env);
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
         let result = claim(&env, &contract_id, creator, token);
         assert_eq!(result, Err(EarningsError::ZeroBalance));
     }
@@ -752,11 +755,7 @@ mod test {
     /// I3 (boundary) — fee_bps = 10_000 means farmer gets 0, fee gets all.
     #[test]
     fn prop_full_fee_farmer_gets_zero() {
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         let creator = Address::generate(&env);
         let (farmer_amount, fee_amount) =
@@ -771,11 +770,7 @@ mod test {
     /// I3 (boundary) — fee_bps = 0 means farmer gets all, fee gets 0.
     #[test]
     fn prop_zero_fee_farmer_gets_all() {
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         let creator = Address::generate(&env);
         let amount: i128 = 5_000;
@@ -790,11 +785,7 @@ mod test {
     /// Multiple creators are independent — crediting one does not affect another.
     #[test]
     fn prop_creators_are_independent() {
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         let alice = Address::generate(&env);
         let bob = Address::generate(&env);

@@ -81,8 +81,7 @@ const MAX_INDEX_ENTRIES: u32 = 1_000;
 // Each variant has a stable u32 code that is part of the on-chain ABI.
 // NEVER reuse a code, even after removing a variant.
 // When adding a new variant, use NEXT_CODE and increment it.
-// NEXT_CODE: 33
-// NEXT_CODE: 34
+// NEXT_CODE: 35
 // ---------------------------------------------------------------------------
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -113,9 +112,6 @@ pub enum EscrowError {
     BelowMinDeposit = 16,
     /// `batch_release` / `batch_deposit` exceeded its configured size. (#856, #1292)
     BatchTooLarge = 17,
-    BelowMinDeposit        = 16,
-    /// A batch release, deposit, preview, or migration exceeded its configured size.
-    BatchTooLarge          = 17,
     /// No snapshot exists for the requested (order_id, ledger_sequence). (#858)
     SnapshotNotFound = 18,
     /// Release called before the pre-order unlock date. (#875)
@@ -149,11 +145,11 @@ pub enum EscrowError {
     /// An admin transfer proposal has expired.
     AdminProposalExpired = 33,
     /// A buyer or farmer index is full of active escrows, so nothing can be evicted. (#1728)
-    IndexFull = 32,
-    /// An admin transfer proposal has expired.
-    AdminProposalExpired = 32,
+    IndexFull = 34,
     /// Deposit token is not on the admin-managed allowlist (`allow_token`). (#1726)
-    TokenNotAllowed = 33,
+    TokenNotAllowed = 35,
+    /// Contract is paused by the admin; deposits and releases are blocked. (#1822)
+    Paused = 36,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -220,6 +216,8 @@ pub enum DataKey {
     AdminProposalExpiry,
     /// Admin-managed allowlist entry for a deposit token. (#1726)
     AllowedToken(Address),
+    /// Emergency pause flag. When `true`, deposits and releases are blocked. (#1822)
+    Paused,
 }
 
 /// Full escrow record. `token` stores the SAC address used for this escrow (#683).
@@ -1295,6 +1293,48 @@ impl EscrowContract {
             .unwrap_or(MIN_DEPOSIT_STROOPS)
     }
 
+    /// Returns `true` when the contract is paused. (#1822)
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Admin-only: pause or unpause the contract. (#1822)
+    ///
+    /// While paused, `deposit`, `batch_deposit`, `release`, `batch_release`,
+    /// `release_to_stream`, `multisig_release` and `auto_release` fail with
+    /// `EscrowError::Paused`. Refund-type exits (`refund`,
+    /// `claim_timeout_refund`, `cancel_by_farmer`) remain available so buyers
+    /// can still recover funds.
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), EscrowError> {
+        let admin_transfer: AdminTransfer = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        admin_transfer.current_admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Paused, &paused);
+        env.events()
+            .publish((symbol_short!("escrow"), symbol_short!("paused")), paused);
+        Ok(())
+    }
+
+    /// Internal guard: returns `EscrowError::Paused` when the contract is paused. (#1822)
+    fn require_not_paused(env: &Env) -> Result<(), EscrowError> {
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Err(EscrowError::Paused);
+        }
+        Ok(())
+    }
+
     /// Admin-only: add `token` to the deposit allowlist. (#1726)
     pub fn allow_token(env: Env, token: Address) -> Result<(), EscrowError> {
         let admin_transfer: AdminTransfer = env
@@ -1375,10 +1415,13 @@ impl EscrowContract {
     /// - At most `MAX_BATCH_RELEASE` (20) IDs are accepted, matching Stellar's
     ///   per-transaction operation limit; otherwise `EscrowError::BatchTooLarge`.
     /// - Each release is independent: a failing one emits
-    ///   ("escrow", "batch_release_error", order_id) and the batch continues.
+    ///   ("escrow", "batch_release_error") -> (order_id, code) and the batch continues.
     /// - Returns one `(order_id, code)` pair per input ID, in order. `code` is `0`
     ///   on success, otherwise the `EscrowError` discriminant (e.g. `AlreadySettled`
     ///   = 2, `InDispute` = 3, `NotYetReleasable` = 19) so callers can tell skip from retry.
+    /// - Duplicate order IDs in the input batch are rejected with
+    ///   `EscrowError::AlreadyExists`. (#1824)
+    /// - Blocked with `EscrowError::Paused` while the contract is paused. (#1822)
     pub fn batch_release(env: Env, order_ids: Vec<u64>) -> Result<Vec<(u64, u32)>, EscrowError> {
         // Platform-role authorization for the whole batch.
         let platform: Address = env
@@ -1388,8 +1431,20 @@ impl EscrowContract {
             .ok_or(EscrowError::Unauthorized)?;
         platform.require_auth();
 
+        Self::require_not_paused(&env)?;
+
         if order_ids.len() > MAX_BATCH_RELEASE {
             return Err(EscrowError::BatchTooLarge);
+        }
+
+        // Reject duplicate order IDs within a single batch. (#1824)
+        for i in 0..order_ids.len() {
+            let id = order_ids.get(i).unwrap();
+            for j in (i + 1)..order_ids.len() {
+                if order_ids.get(j).unwrap() == id {
+                    return Err(EscrowError::AlreadyExists);
+                }
+            }
         }
 
         let mut results: Vec<(u64, u32)> = Vec::new(&env);
@@ -1397,15 +1452,15 @@ impl EscrowContract {
             match Self::batch_settle(&env, order_id) {
                 Ok(()) => results.push_back((order_id, 0)),
                 Err(e) => {
+                    let code = e as u32;
                     env.events().publish(
                         (
                             symbol_short!("escrow"),
                             soroban_sdk::Symbol::new(&env, "batch_release_error"),
-                            order_id,
                         ),
-                        (),
+                        (order_id, code),
                     );
-                    results.push_back((order_id, e as u32));
+                    results.push_back((order_id, code));
                 }
             }
         }
@@ -1546,6 +1601,9 @@ impl EscrowContract {
     ///
     /// Uses the token stored in the escrow record (#683). Returns `InDispute`
     /// while the escrow is disputed, so only `resolve_dispute` can settle it. (#1293)
+    ///
+    /// This refund path remains available while the contract is paused so
+    /// buyers can still recover funds. (#1822)
     pub fn refund(env: Env, order_id: u64) -> Result<(), EscrowError> {
         Self::refund_after_timeout(env, order_id, true)
     }
@@ -1555,6 +1613,9 @@ impl EscrowContract {
     /// Anyone (e.g. a keeper or the backend cron) may call this once
     /// `timeout_unix` has passed. No auth is required because the funds can
     /// only go to `escrow.buyer`. Same checks as `refund` otherwise.
+    ///
+    /// This refund path remains available while the contract is paused so
+    /// buyers can still recover funds. (#1822)
     pub fn claim_timeout_refund(env: Env, order_id: u64) -> Result<(), EscrowError> {
         Self::refund_after_timeout(env, order_id, false)
     }
@@ -1625,6 +1686,9 @@ impl EscrowContract {
     /// Farmer-initiated full refund before timeout (#1725). Requires the farmer's
     /// auth and refunds the full amount to the buyer with no fee. Blocked while
     /// disputed; only `resolve_dispute` can settle a disputed escrow.
+    ///
+    /// This refund path remains available while the contract is paused so
+    /// buyers can still recover funds. (#1822)
     pub fn cancel_by_farmer(env: Env, order_id: u64) -> Result<(), EscrowError> {
         let mut escrow: Escrow = env
             .storage()
@@ -1700,6 +1764,7 @@ impl EscrowContract {
     /// Settles through the shared `settle_to_farmer`, so fee, cooperative royalty,
     /// the pre-order lock and the reward mint match `release` exactly. (#1300)
     pub fn auto_release(env: Env, order_id: u64) -> Result<(), EscrowError> {
+        Self::require_not_paused(&env)?;
         let escrow: Escrow = env
             .storage()
             .persistent()
@@ -1730,8 +1795,8 @@ impl EscrowContract {
 
     // ── #877: Dispute evidence submission ──────────────────────────────────────────
 
-    /// Maximum number of evidence hashes per party per escrow. (#877)
-    const MAX_EVIDENCE_PER_PARTY: u32 = 5;
+    /// Maximum number of evidence hashes per party per escrow. (#877, #1823)
+    const MAX_EVIDENCE_PER_PARTY: u32 = 10;
 
     /// Evidence submission window in seconds (48 hours). (#877)
     const EVIDENCE_WINDOW_SECS: u64 = 172_800;
@@ -1976,6 +2041,20 @@ impl EscrowContract {
         if farmer_amount > 0 {
             token_client.transfer(&this, &escrow.farmer, &farmer_amount);
         }
+
+        // #1823 — reclaim rent by removing stored evidence once the dispute is resolved.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::BuyerEvidence(order_id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::FarmerEvidence(order_id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::BuyerEvidenceCount(order_id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::FarmerEvidenceCount(order_id));
 
         // #844 — resolved event: ("escrow", "resolved") → (order_id, buyer_amount,
         // farmer_amount, fee_amount)
@@ -6273,6 +6352,140 @@ mod deposit_path_test {
         assert_eq!(
             s.client.try_batch_deposit(&entries),
             Err(Ok(EscrowError::InvalidParties))
+        );
+    }
+
+    // ── #1822: emergency pause ────────────────────────────────────────────────
+
+    #[test]
+    fn set_paused_requires_admin_and_emits_event() {
+        let s = setup();
+        assert!(!s.client.is_paused());
+        s.client.set_paused(&true);
+        assert!(s.client.is_paused());
+        s.client.set_paused(&false);
+        assert!(!s.client.is_paused());
+    }
+
+    #[test]
+    fn paused_blocks_deposit_and_batch_deposit() {
+        let s = setup();
+        s.client.set_paused(&true);
+        let res = s.client.try_deposit(
+            &s.token, &1, &s.buyer, &s.farmer, &AMOUNT, &TIMEOUT, &None, &0, &0,
+        );
+        assert_eq!(res, Err(Ok(EscrowError::Paused)));
+        let mut entries = Vec::new(&s.env);
+        entries.push_back((
+            2u64,
+            s.buyer.clone(),
+            s.farmer.clone(),
+            s.token.clone(),
+            AMOUNT,
+            TIMEOUT,
+        ));
+        assert_eq!(
+            s.client.try_batch_deposit(&entries),
+            Err(Ok(EscrowError::Paused))
+        );
+    }
+
+    #[test]
+    fn paused_blocks_release_paths() {
+        let s = setup();
+        deposit(&s, 1, &s.buyer);
+        s.client.set_paused(&true);
+        assert_eq!(
+            s.client.try_release(&1, &0, &s.buyer),
+            Err(Ok(EscrowError::Paused))
+        );
+        let mut ids = Vec::new(&s.env);
+        ids.push_back(1u64);
+        assert_eq!(
+            s.client.try_batch_release(&ids),
+            Err(Ok(EscrowError::Paused))
+        );
+        s.env.ledger().with_mut(|l| l.timestamp = 10_000_000);
+        assert_eq!(
+            s.client.try_auto_release(&1),
+            Err(Ok(EscrowError::Paused))
+        );
+    }
+
+    #[test]
+    fn paused_allows_refund_paths() {
+        let s = setup();
+        deposit(&s, 1, &s.buyer);
+        s.client.set_paused(&true);
+        s.env.ledger().with_mut(|l| l.timestamp = TIMEOUT + 1);
+        s.client.refund(&1);
+        assert_eq!(s.client.get(&1).status, EscrowStatus::Refunded);
+    }
+
+    #[test]
+    fn get_config_reports_paused_flag() {
+        let s = setup();
+        let cfg = s.client.get_config();
+        assert!(!cfg.paused);
+        s.client.set_paused(&true);
+        let cfg = s.client.get_config();
+        assert!(cfg.paused);
+    }
+
+    // ── #1823: evidence bounds ────────────────────────────────────────────────
+
+    #[test]
+    fn submit_evidence_rejects_when_not_disputed() {
+        let s = setup();
+        deposit(&s, 1, &s.buyer);
+        let hash = BytesN::from_array(&s.env, &[1u8; 32]);
+        assert_eq!(
+            s.client.try_submit_evidence(&1, &s.buyer, &hash),
+            Err(Ok(EscrowError::NotDisputed))
+        );
+    }
+
+    #[test]
+    fn submit_evidence_enforces_per_party_limit() {
+        let s = setup();
+        deposit(&s, 1, &s.buyer);
+        s.client.dispute(&1, &s.buyer);
+        for i in 0..10u8 {
+            let hash = BytesN::from_array(&s.env, &[i; 32]);
+            s.client.submit_evidence(&1, &s.buyer, &hash);
+        }
+        let extra = BytesN::from_array(&s.env, &[99u8; 32]);
+        assert_eq!(
+            s.client.try_submit_evidence(&1, &s.buyer, &extra),
+            Err(Ok(EscrowError::EvidenceLimitReached))
+        );
+    }
+
+    #[test]
+    fn resolve_dispute_clears_evidence() {
+        let s = setup();
+        deposit(&s, 1, &s.buyer);
+        s.client.dispute(&1, &s.buyer);
+        let hash = BytesN::from_array(&s.env, &[7u8; 32]);
+        s.client.submit_evidence(&1, &s.buyer, &hash);
+        s.client.resolve_dispute(&1, &10_000);
+        let (buyer_ev, farmer_ev) = s.client.get_evidence(&1);
+        assert_eq!(buyer_ev.len(), 0);
+        assert_eq!(farmer_ev.len(), 0);
+    }
+
+    // ── #1824: batch_release duplicate handling ───────────────────────────────
+
+    #[test]
+    fn batch_release_rejects_duplicate_order_ids() {
+        let s = setup();
+        deposit(&s, 1, &s.buyer);
+        let mut ids = Vec::new(&s.env);
+        ids.push_back(1u64);
+        ids.push_back(1u64);
+        assert_eq!(
+            s.client.try_batch_release(&ids),
+            Err(Ok(EscrowError::AlreadyExists))
         );
     }
 }

@@ -1,11 +1,59 @@
 //! Shared Soroban test fixtures: generated accounts and minimal mock tokens.
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, contracttype, testutils::Address as _, Address, Env};
+use soroban_sdk::{
+    contract, contractimpl, contracttype,
+    testutils::{Address as _, Ledger as _},
+    token::{StellarAssetClient, TokenClient},
+    Address, Env,
+};
 
 /// Generate `N` fresh accounts.
 pub fn accounts<const N: usize>(env: &Env) -> [Address; N] {
     core::array::from_fn(|_| Address::generate(env))
+}
+
+/// Create a test [`Env`] with a deterministic ledger timestamp and sequence number.
+pub fn setup_env() -> Env {
+    let env = Env::default();
+    env.ledger().with_mut(|li| {
+        li.timestamp = 1_700_000_000;
+        li.sequence_number = 1;
+    });
+    env
+}
+
+/// Register a Stellar Asset Contract (SAC) token with `admin` as its admin.
+///
+/// The returned address can be used with [`fund`] and with
+/// [`soroban_sdk::token::TokenClient`] / [`soroban_sdk::token::StellarAssetClient`].
+pub fn create_sac_token(env: &Env, admin: &Address) -> Address {
+    env.register_stellar_asset_contract_v2(admin.clone())
+        .address()
+}
+
+/// Mint `amount` of `token` (a SAC created by [`create_sac_token`]) to `to`.
+pub fn fund(env: &Env, token: &Address, to: &Address, amount: i128) {
+    StellarAssetClient::new(env, token).mint(to, &amount);
+}
+
+/// Read the balance of `id` for `token` (a SAC created by [`create_sac_token`]).
+pub fn balance_of(env: &Env, token: &Address, id: &Address) -> i128 {
+    TokenClient::new(env, token).balance(id)
+}
+
+/// Advance the ledger timestamp by `secs` seconds.
+pub fn advance_time(env: &Env, secs: u64) {
+    env.ledger().with_mut(|li| {
+        li.timestamp += secs;
+    });
+}
+
+/// Advance the ledger sequence number by `n` ledgers.
+pub fn advance_ledgers(env: &Env, n: u32) {
+    env.ledger().with_mut(|li| {
+        li.sequence_number += n;
+    });
 }
 
 /// Generate a fresh account and mint `amount` of `token` (a [`MockToken`]) to it.

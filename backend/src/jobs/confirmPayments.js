@@ -3,6 +3,7 @@ const { findIncomingPaymentsByMemo } = require('../utils/stellar');
 const logger = require('../logger');
 const { sendLowStockAlert } = require('../utils/mailer');
 const { broadcastStockUpdate } = require('../utils/stockUpdates');
+const { mapEscrowError, isEscrowSuccess } = require('../services/escrowErrors');
 
 const POLL_INTERVAL_MS = parseInt(process.env.CONFIRM_PAYMENTS_INTERVAL_MS || '15000', 10);
 const TIMEOUT_MS = 60000;
@@ -98,7 +99,33 @@ async function confirmPendingOrders() {
   }
 }
 
-module.exports = { confirmPendingOrders, POLL_INTERVAL_MS };
+/**
+ * Interprets the `Vec<(u64, u32)>` returned by the escrow contract's
+ * `batch_release(order_ids)`: `0` means success, any other value is the
+ * `EscrowError` discriminant. Logs one line per order and returns the
+ * mapped outcomes so callers can act on failures.
+ */
+function processBatchReleaseResults(results) {
+  const outcomes = [];
+  for (const [orderId, code] of results) {
+    if (isEscrowSuccess(code)) {
+      logger.info('[confirm] batch_release succeeded', { orderId, code });
+      outcomes.push({ orderId, code, ok: true });
+      continue;
+    }
+    const mapped = mapEscrowError(code);
+    logger.error('[confirm] batch_release failed', {
+      orderId,
+      code,
+      errorCode: mapped.code,
+      errorMessage: mapped.message,
+    });
+    outcomes.push({ orderId, code, ok: false, error: mapped });
+  }
+  return outcomes;
+}
+
+module.exports = { confirmPendingOrders, POLL_INTERVAL_MS, processBatchReleaseResults };
 async function publishStockUpdate(order) {
   try {
     const { rows } = await db.query(
@@ -157,4 +184,4 @@ function start() {
   return timer;
 }
 
-module.exports = { start, confirmPendingOrders };
+module.exports = { start, confirmPendingOrders, processBatchReleaseResults };

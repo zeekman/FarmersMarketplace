@@ -39,6 +39,7 @@ const SOROBAN_ESCROW_ERRORS = {
   31: { code: 'escrow_not_in_dispute', httpStatus: 409, userMessage: 'This order is not currently in dispute.' },
   32: { code: 'escrow_invalid_fee_bps', httpStatus: 400, userMessage: 'The platform fee exceeds the 5% maximum.' },
   33: { code: 'escrow_admin_proposal_expired', httpStatus: 409, userMessage: 'The pending admin transfer has expired.' },
+  34: { code: 'escrow_paused', httpStatus: 503, userMessage: 'Escrow deposits and releases are temporarily paused. Refunds remain available.' },
 };
 
 // Historical discriminants from contract/src/errors.rs. Never use this table
@@ -82,9 +83,24 @@ function parseEscrowError(error, contractKind) {
   return table[Number(match[1])] || null;
 }
 
+/**
+ * Map a numeric `batch_release` status code returned by the Soroban escrow
+ * contract to its error entry. `0` means success and yields null; any other
+ * value is the `EscrowError` discriminant. Unknown codes yield null.
+ *
+ * @param {number} statusCode
+ * @returns {{ code: string, httpStatus: number, userMessage: string } | null}
+ */
+function parseBatchReleaseCode(statusCode) {
+  const numeric = Number(statusCode);
+  if (!Number.isInteger(numeric) || numeric === 0) return null;
+  return SOROBAN_ESCROW_ERRORS[numeric] || null;
+}
+
 module.exports = {
   ESCROW_ERROR_TABLES,
   LEGACY_ESCROW_ERRORS,
   SOROBAN_ESCROW_ERRORS,
+  parseBatchReleaseCode,
   parseEscrowError,
 };

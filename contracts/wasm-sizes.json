@@ -1,1 +1,26 @@
-{}
+{
+  "contracts": {
+    "escrow": {
+      "wasm": "escrow.wasm",
+      "size_bytes": 0,
+      "dev_dependencies_excluded": ["test-utils"]
+    },
+    "creator-earnings": {
+      "wasm": "creator_earnings.wasm",
+      "size_bytes": 0,
+      "dev_dependencies_excluded": ["test-utils"]
+    },
+    "carbon-offset": {
+      "wasm": "carbon_offset.wasm",
+      "size_bytes": 0,
+      "dev_dependencies_excluded": ["test-utils"]
+    },
+    "reward-token": {
+      "wasm": "reward_token.wasm",
+      "size_bytes": 0,
+      "dev_dependencies_excluded": ["test-utils"]
+    }
+  },
+  "forbidden_in_release_wasm": ["test-utils"],
+  "notes": "test-utils must remain a dev-dependency only and must never be linked into release WASM artifacts. Size values are populated by the release build script."
+}
