@@ -14,6 +14,7 @@ const AutomaticOrderProcessor = require('../services/AutomaticOrderProcessor');
 const logger = require('../logger');
 const { stockClients, broadcastStockUpdate } = require('../utils/stockUpdates');
 const sse = require('../utils/sse');
+const listProducts = require('./listProducts');
 
 
 const VALID_ALLERGENS = ['gluten', 'nuts', 'dairy', 'eggs', 'soy', 'shellfish'];
@@ -55,115 +56,6 @@ function optionalAuth(req, res, next) {
  *     summary: Browse all products (paginated, filterable)
  *     tags: [Products]
  */
-// GET /api/products - public browse with optional filters
-async function listProducts(req, res) {
-  const role = req.user?.role || 'public';
-  const cacheKey = `products:${role}:${JSON.stringify(req.query)}`;
-  const cached = await cache.get(cacheKey);
-  if (cached) return res.json(cached);
-
-  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
-  const offset = (page - 1) * limit;
-  const { category, minPrice, maxPrice, seller, available = 'true', lat, lng, radius, grade, q } = req.query;
-
-  const conditions = [];
-  const params = [];
-  const categoryJoin = category
-    ? `JOIN product_categories pc ON pc.product_id = p.id
-       JOIN categories c ON c.id = pc.category_id`
-    : '';
-
-  if (available === 'true') conditions.push('p.quantity > 0');
-  conditions.push(`(p.best_before IS NULL OR p.best_before >= CURRENT_DATE)`);
-  const now = db.isPostgres ? 'NOW()' : "datetime('now')";
-  conditions.push(`(p.available_from IS NULL OR p.available_from <= ${now})`);
-  conditions.push(`(p.available_until IS NULL OR p.available_until >= ${now})`);
-  if (category) { conditions.push(`c.slug = $${params.length + 1}`); params.push(category); }
-  if (minPrice !== undefined) { const min = parseFloat(minPrice); if (!Number.isNaN(min)) { conditions.push(`p.price >= $${params.length + 1}`); params.push(min); } }
-  if (maxPrice !== undefined) { const max = parseFloat(maxPrice); if (!Number.isNaN(max)) { conditions.push(`p.price <= $${params.length + 1}`); params.push(max); } }
-  if (seller) { conditions.push(`u.name ${db.isPostgres ? 'ILIKE' : 'LIKE'} $${params.length + 1}`); params.push(`%${seller}%`); }
-  if (grade) {
-    const VALID_GRADES = ['A', 'B', 'C', 'Ungraded'];
-    if (VALID_GRADES.includes(grade)) { conditions.push(`p.grade = $${params.length + 1}`); params.push(grade); }
-  }
-
-  // Full-text search: PostgreSQL uses tsvector/GIN; SQLite falls back to LIKE
-  let tsRankSelect = '';
-  let tsOrderBy = null;
-  if (q && q.trim()) {
-    if (db.isPostgres) {
-      conditions.push(`p.search_vector @@ plainto_tsquery('english', $${params.length + 1})`);
-      params.push(q.trim());
-      tsRankSelect = `, ts_rank(p.search_vector, plainto_tsquery('english', $${params.length})) as _ts_rank`;
-      tsOrderBy = '_ts_rank DESC';
-    } else {
-      const likeQ = `%${q.trim()}%`;
-      conditions.push(`(p.name LIKE $${params.length + 1} OR p.description LIKE $${params.length + 2})`);
-      params.push(likeQ, likeQ);
-    }
-  }
-
-  const filterLat = parseFloat(lat);
-  const filterLng = parseFloat(lng);
-  const filterRadius = parseFloat(radius);
-  if (!Number.isNaN(filterLat) && !Number.isNaN(filterLng) && !Number.isNaN(filterRadius) && filterRadius > 0) {
-    conditions.push('u.latitude IS NOT NULL AND u.longitude IS NOT NULL');
-    conditions.push(
-      `(6371 * acos(LEAST(1.0, cos(radians($${params.length + 1})) * cos(radians(u.latitude)) * cos(radians(u.longitude) - radians($${params.length + 2})) + sin(radians($${params.length + 1})) * sin(radians(u.latitude))))) <= $${params.length + 3}`
-    );
-    params.push(filterLat, filterLng, filterRadius);
-  }
-
-  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-
-  const { rows: countRows } = await db.query(
-    `SELECT COUNT(*) as count FROM products p JOIN users u ON p.farmer_id = u.id ${categoryJoin} ${where}`,
-    params
-  );
-  const total = parseInt(countRows[0].count);
-
-  const VALID_SORTS = { price_asc: 'p.price ASC', price_desc: 'p.price DESC', newest: 'p.created_at DESC', popular: 'order_count DESC', freshest: 'CASE WHEN p.best_before IS NULL THEN 1 ELSE 0 END, p.best_before ASC' };
-  const sortKey = VALID_SORTS[req.query.sort] ? req.query.sort : 'newest';
-  // Text search results ordered by relevance rank; other sorts apply normally
-  const orderBy = tsOrderBy || VALID_SORTS[sortKey];
-  const popularJoin = sortKey === 'popular' && !tsOrderBy
-    ? `LEFT JOIN (SELECT product_id, COUNT(*) as order_count FROM orders WHERE status='paid' GROUP BY product_id) oc ON oc.product_id = p.id`
-    : '';
-  const popularSelect = sortKey === 'popular' && !tsOrderBy ? ', COALESCE(oc.order_count, 0) as order_count' : '';
-
-  const { rows: products } = await db.query(
-    `SELECT p.*, u.name as farmer_name, u.latitude as farmer_lat, u.longitude as farmer_lng, u.farm_address as farmer_farm_address,
-            ROUND(AVG(r.rating)${db.isPostgres ? '::numeric' : ''}, 1) as avg_rating,
-            COUNT(r.id) as review_count${popularSelect}${tsRankSelect}
-     FROM products p
-     JOIN users u ON p.farmer_id = u.id
-     LEFT JOIN reviews r ON r.product_id = p.id AND r.status = 'approved'
-     ${categoryJoin}
-     ${popularJoin}
-     ${where}
-     GROUP BY p.id, u.name, u.latitude, u.longitude, u.farm_address${sortKey === 'popular' ? ', oc.order_count' : ''}
-     ORDER BY ${orderBy} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-    [...params, limit, offset]
-  );
-
-  // Rewrite local upload paths to CDN in production
-  const productsWithImages = products.map((p) => ({
-    ...p,
-    image_url: rewriteImageUrl(p.image_url),
-    farmer_avatar: rewriteImageUrl(p.farmer_avatar),
-  }));
-
-  const payload = { success: true, data: productsWithImages, total, page, limit, totalPages: Math.ceil(total / limit) };
-  if (role !== 'farmer') {
-    payload.data = payload.data.map((row) =>
-      Object.fromEntries(Object.entries(row).filter(([key]) => key !== 'low_stock_threshold'))
-    );
-  }
-  await cache.set(cacheKey, payload, 60);
-  res.json(payload);
-}
-
 router.get('/', optionalAuth, listProducts);
 
 // GET /api/products/allergens — returns the canonical allergen whitelist
