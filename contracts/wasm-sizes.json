@@ -1,1 +1,20 @@
-{}
+{
+  "contracts": {
+    "escrow": {
+      "size_bytes": 0,
+      "updated_at": "generated-by-contracts/wasm-profile.sh --update"
+    },
+    "reward-token": {
+      "size_bytes": 0,
+      "updated_at": "generated-by-contracts/wasm-profile.sh --update"
+    },
+    "soroban-escrow": {
+      "size_bytes": 0,
+      "updated_at": "generated-by-contracts/wasm-profile.sh --update"
+    },
+    "creator-earnings": {
+      "size_bytes": 0,
+      "updated_at": "generated-by-contracts/wasm-profile.sh --update"
+    }
+  }
+}
