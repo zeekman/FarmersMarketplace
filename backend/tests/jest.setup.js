@@ -55,6 +55,7 @@ jest.mock('../src/utils/stellar', () => ({
   fundTestnetAccount: jest.fn().mockResolvedValue({}),
   sendPayment:        jest.fn().mockResolvedValue('TXHASH123'),
   getPlatformFeeInfo: jest.fn((amount) => ({ feePercent: 0, feeAmount: 0, farmerAmount: amount, platformWallet: null })),
+  pathPayment:        jest.fn().mockResolvedValue('PATH_TX_HASH'),
   getPathPaymentSendMax: jest.fn((sourceAmount, slippagePercent = 0.5) => Number(sourceAmount) * (1 + slippagePercent / 100)),
   getPathPaymentEstimate: jest.fn().mockResolvedValue({ sourceAmount: 2, path: [] }),
   generatePaymentLink: jest.fn(() => 'web+stellar:pay?destination=TEST'),
@@ -121,6 +122,7 @@ jest.mock('../src/utils/idempotency', () => ({
   claimIdempotencyKey: jest.fn().mockResolvedValue({ status: 'claimed' }),
   releaseIdempotencyKey: jest.fn().mockResolvedValue(undefined),
   cacheResponse: jest.fn(),
+  hashRequestBody: jest.fn(() => 'mock-request-hash'),
 }));
 jest.mock('../src/services/AutomaticOrderProcessor', () =>
   jest.fn().mockImplementation(() => ({
