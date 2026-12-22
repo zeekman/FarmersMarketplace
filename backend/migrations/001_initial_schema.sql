@@ -112,10 +112,37 @@ CREATE TABLE IF NOT EXISTS messages (
   sender_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   receiver_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   product_id  INTEGER REFERENCES products(id) ON DELETE SET NULL,
+  order_id    INTEGER REFERENCES orders(id) ON DELETE SET NULL,
   content     TEXT NOT NULL,
   read_at     DATETIME,
   created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_messages_order_id ON messages(order_id);
+CREATE INDEX IF NOT EXISTS idx_messages_receiver_unread ON messages(receiver_id, read_at);
+CREATE INDEX IF NOT EXISTS idx_messages_sender_receiver ON messages(sender_id, receiver_id);
+
+CREATE TABLE IF NOT EXISTS blocked_users (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  blocker_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  blocked_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(blocker_id, blocked_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_blocked_users_blocked_id ON blocked_users(blocked_id);
+
+CREATE TABLE IF NOT EXISTS message_reports (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id  INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  reporter_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  reason      TEXT,
+  status      TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','reviewed','dismissed','actioned')),
+  created_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(message_id, reporter_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_reports_status ON message_reports(status);
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (
   key        TEXT PRIMARY KEY,
