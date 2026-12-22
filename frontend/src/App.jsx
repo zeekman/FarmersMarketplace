@@ -15,6 +15,8 @@ const Home = lazy(() => import('./pages/Home'));
 const Marketplace = lazy(() => import('./pages/Marketplace'));
 const ProductDetail = lazy(() => import('./pages/ProductDetail'));
 const Orders = lazy(() => import('./pages/Orders'));
+const Disputes = lazy(() => import('./pages/Disputes'));
+const DisputeDetail = lazy(() => import('./pages/DisputeDetail'));
 const Wallet = lazy(() => import('./pages/Wallet'));
 const Notifications = lazy(() => import('./pages/Notifications'));
 const Messages = lazy(() => import('./pages/Messages'));
@@ -66,6 +68,22 @@ function App() {
                         element={
                           <ProtectedRoute>
                             <Orders />
+                          </ProtectedRoute>
+                        }
+                      />
+                      <Route
+                        path="/disputes"
+                        element={
+                          <ProtectedRoute>
+                            <Disputes />
+                          </ProtectedRoute>
+                        }
+                      />
+                      <Route
+                        path="/disputes/:id"
+                        element={
+                          <ProtectedRoute>
+                            <DisputeDetail />
                           </ProtectedRoute>
                         }
                       />
