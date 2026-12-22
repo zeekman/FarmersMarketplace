@@ -136,6 +136,7 @@ jest.mock('../src/cache', () => ({
   set: jest.fn().mockResolvedValue(undefined),
   del: jest.fn().mockResolvedValue(undefined),
   delByPattern: jest.fn().mockResolvedValue(undefined),
+  isReady: jest.fn(() => false),
 }));
 
 // --- requestLogger mock (uuid is ESM in v13, avoid parse error) ---
@@ -252,7 +253,13 @@ beforeEach(() => {
 
   const idempotency = jest.requireMock('../src/utils/idempotency');
   idempotency.getCachedResponse.mockResolvedValue(null);
+  idempotency.claimIdempotencyKey?.mockResolvedValue({ status: 'claimed' });
+  idempotency.releaseIdempotencyKey?.mockResolvedValue(undefined);
   idempotency.cacheResponse.mockResolvedValue(undefined);
+  idempotency.hashRequestBody?.mockReturnValue('mock-request-hash');
+
+  const cache = jest.requireMock('../src/cache');
+  cache.isReady?.mockReturnValue(false);
 
   const stellar = jest.requireMock('../src/utils/stellar');
   stellar.createWallet.mockReturnValue({ publicKey: 'GPUBKEY', secretKey: 'SSECRET' });

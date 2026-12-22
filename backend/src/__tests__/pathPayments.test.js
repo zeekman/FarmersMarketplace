@@ -435,4 +435,103 @@ describe('POST /api/orders with pay_asset path payments', () => {
       })
     );
   });
+
+  it('rejects malformed pay_asset with 400 invalid_pay_asset', async () => {
+    const res = await request(app)
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .set('X-Idempotency-Key', '550e8400-e29b-41d4-a716-446655440208')
+      .send({ product_id: 10, quantity: 2, pay_asset: 'USDC:NOT_A_KEY' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('invalid_pay_asset');
+  });
+
+  it('rejects tampered quote_id with 400 invalid_quote and mismatched quote_id with 422 quote_mismatch', async () => {
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [product], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [buyer], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ cnt: '0' }], rowCount: 1 });
+
+    const badSigRes = await request(app)
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .set('X-Idempotency-Key', '550e8400-e29b-41d4-a716-446655440209')
+      .send({ product_id: 10, quantity: 2, pay_asset: USDC_ASSET, quote_id: 'abc.invalid' });
+
+    expect(badSigRes.status).toBe(400);
+    expect(badSigRes.body.code).toBe('invalid_quote');
+
+    const wrongAmountQuote = createSignedQuote({
+      payAsset: USDC_ASSET,
+      destAmount: 99,
+      sourceAmount: 10,
+      maxSend: 10.05,
+      slippagePct: 0.5,
+      nowMs: Date.now(),
+    });
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [product], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [buyer], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ cnt: '0' }], rowCount: 1 });
+
+    const mismatchRes = await request(app)
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .set('X-Idempotency-Key', '550e8400-e29b-41d4-a716-446655440210')
+      .send({ product_id: 10, quantity: 2, pay_asset: USDC_ASSET, quote_id: wrongAmountQuote.quoteId });
+
+    expect(mismatchRes.status).toBe(422);
+    expect(mismatchRes.body.code).toBe('quote_mismatch');
+  });
+
+  it('rejects order with 422 slippage_exceeded when live DEX rate exceeds quoted max_send', async () => {
+    const tightQuote = createSignedQuote({
+      payAsset: USDC_ASSET,
+      destAmount: 20,
+      sourceAmount: 2.0,
+      maxSend: 2.01,
+      slippagePct: 0.5,
+      nowMs: Date.now(),
+    });
+    stellar.getPathPaymentEstimate.mockResolvedValueOnce({ sourceAmount: 2.5, path: [] });
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [product], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [buyer], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ cnt: '0' }], rowCount: 1 });
+
+    const res = await request(app)
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .set('X-Idempotency-Key', '550e8400-e29b-41d4-a716-446655440211')
+      .send({ product_id: 10, quantity: 2, pay_asset: USDC_ASSET, quote_id: tightQuote.quoteId });
+
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('slippage_exceeded');
+    expect(stellar.pathPayment).not.toHaveBeenCalled();
+  });
+
+  it('deletes pending order and restores stock with 422 no_payment_path if pathPayment submission fails', async () => {
+    stellar.pathPayment.mockRejectedValueOnce(new Error('op_over_sendmax'));
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [product], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [buyer], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ cnt: '0' }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ quantity: 18 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [{ id: 212 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // DELETE FROM orders
+      .mockResolvedValueOnce({ rows: [{ quantity: 20 }], rowCount: 1 }); // restore stock
+
+    const res = await request(app)
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .set('X-Idempotency-Key', '550e8400-e29b-41d4-a716-446655440212')
+      .send({ product_id: 10, quantity: 2, pay_asset: USDC_ASSET });
+
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('no_payment_path');
+    const deleteCall = mockDb.query.mock.calls.find(([sql]) => sql.includes('DELETE FROM orders'));
+    expect(deleteCall).toBeDefined();
+  });
 });
