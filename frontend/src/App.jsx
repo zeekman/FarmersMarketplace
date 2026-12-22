@@ -27,7 +27,6 @@ const ReactQueryDevtools = import.meta.env.DEV
   ? lazy(() => import('@tanstack/react-query-devtools').then(m => ({ default: m.ReactQueryDevtools })))
   : () => null;
 import { initSentry } from './utils/sentry';
-import { getLocaleDirection } from './i18n';
 
 const LoginPage = lazy(() => import('./pages/Auth').then(m => ({ default: m.LoginPage })));
 const RegisterPage = lazy(() => import('./pages/Auth').then(m => ({ default: m.RegisterPage })));
@@ -49,65 +48,12 @@ const AccountRecovery = lazy(() => import('./pages/Settings').then(m => ({ defau
 const Messages = lazy(() => import('./pages/Messages'));
 const Notifications = lazy(() => import('./pages/Notifications'));
 const NotFound = lazy(() => import('./pages/NotFound'));
+const Auctions = lazy(() => import('./pages/Auctions'));
+const AuctionDetail = lazy(() => import('./pages/AuctionDetail'));
 
 function RoleMismatch({ role }) {
   useEffect(() => {
     showToast(`This page is for ${role}s only`, 'error');
-  }, [role]);
-  return <Navigate to="/" replace />;
-}
-
-function PrivateRoute({ children, role }) {
-  const { user, loading } = useAuth();
-  const location = useLocation();
-  if (loading) return <PageLoader />;
-  if (!user) return <Navigate to="/login" replace state={{ from: location }} />;
-  if (role && user.role !== role) return <RoleMismatch role={role} />;
-function PrivateRoute({ children, role }) {
-  const { user, loading } = useAuth();
-  const { t } = useTranslation();
-  const location = useLocation();
-  const [shouldRedirect, setShouldRedirect] = React.useState(false);
-
-  // Fire toast from effect, not during render, to avoid React 19 "setState in render" warning
-  React.useEffect(() => {
-    if (user && role && user.role !== role) {
-      const roleMessages = {
-        farmer: t('privateRoute.farmerOnly'),
-        buyer: t('privateRoute.buyerOnly'),
-        admin: t('privateRoute.adminOnly'),
-      };
-      if (roleMessages[role]) {
-        toast(roleMessages[role], { type: 'warning' });
-      }
-      setShouldRedirect(true);
-    }
-  }, [user, role, t]);
-
-  if (loading) return <PageLoader />;
-  
-  if (!user) {
-    return <Navigate to="/login" state={{ from: location }} replace />;
-  }
-  
-  if (role && user.role !== role) {
-    const roleMessages = {
-      farmer: t('privateRoute.farmerOnly'),
-      buyer: t('privateRoute.buyerOnly'),
-      admin: t('privateRoute.adminOnly'),
-    };
-    if (roleMessages[role]) {
-      toast.warning(roleMessages[role]);
-    if (shouldRedirect) {
-      return <Navigate to="/" replace />;
-    }
-    return <PageLoader />;
-  }
-  
-
-function RoleMismatch({ role }) {
-  useEffect(() => {
-    toast.error(`This page is for ${role}s only`);
   }, [role]);
   return <Navigate to="/" replace />;
 }
@@ -186,18 +132,20 @@ function AppContent() {
             <Route path="/verify-email" element={<VerifyEmailPage />} />
             <Route path="/marketplace" element={<Marketplace />} />
             <Route path="/compare" element={<Compare />} />
+            <Route path="/auctions" element={<Auctions />} />
+            <Route path="/auctions/:id" element={<AuctionDetail />} />
             <Route path="/product/:id" element={<ProductDetail />} />
-            <Route path="/dashboard" element={<PrivateRoute role="farmer"><Dashboard /></PrivateRoute>} />
             <Route path="/wallet" element={<PrivateRoute><Wallet /></PrivateRoute>} />
             <Route path="/orders" element={<PrivateRoute><Orders /></PrivateRoute>} />
-            <Route path="/subscriptions" element={<PrivateRoute role="buyer"><Subscriptions /></PrivateRoute>} />
-            <Route path="/admin" element={<PrivateRoute role="admin"><AdminDashboard /></PrivateRoute>} />
+            <Route path="/subscriptions" element={<PrivateRoute><Subscriptions /></PrivateRoute>} />
             <Route path="/farmer/:id" element={<FarmerProfile />} />
-            <Route path="/addresses" element={<PrivateRoute role="buyer"><AddressBook /></PrivateRoute>} />
+            <Route path="/dashboard" element={<PrivateRoute role="farmer"><Dashboard /></PrivateRoute>} />
+            <Route path="/admin" element={<PrivateRoute role="admin"><AdminDashboard /></PrivateRoute>} />
+            <Route path="/address-book" element={<PrivateRoute><AddressBook /></PrivateRoute>} />
             <Route path="/settings" element={<PrivateRoute><Settings /></PrivateRoute>} />
+            <Route path="/account-recovery" element={<PrivateRoute><AccountRecovery /></PrivateRoute>} />
             <Route path="/messages" element={<PrivateRoute><Messages /></PrivateRoute>} />
             <Route path="/notifications" element={<PrivateRoute><Notifications /></PrivateRoute>} />
-            <Route path="/recover" element={<AccountRecovery />} />
             <Route path="*" element={<NotFound />} />
           </Routes>
           </RouteErrorBoundary>
@@ -207,33 +155,32 @@ function AppContent() {
   );
 }
 
-export default function App() {
-  React.useEffect(() => {
-    return startOutboxSync();
+function App() {
+  useEffect(() => {
+    initSentry();
+    startOutboxSync();
   }, []);
 
   return (
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
-      <ThemeProvider>
-        <AuthProvider>
-          <FavoritesProvider>
-            <CompareProvider>
-              <LoadingProvider>
-                <NetworkProvider>
-                  <AppContent />
-                </NetworkProvider>
-              </LoadingProvider>
-            </CompareProvider>
-          </FavoritesProvider>
-        </AuthProvider>
-      </ThemeProvider>
-      {import.meta.env.DEV && (
-        <Suspense fallback={null}>
-          <ReactQueryDevtools initialIsOpen={false} />
-        </Suspense>
-      )}
+        <ThemeProvider>
+          <NetworkProvider>
+            <AuthProvider>
+              <FavoritesProvider>
+                <CompareProvider>
+                  <LoadingProvider>
+                    <AppContent />
+                  </LoadingProvider>
+                </CompareProvider>
+              </FavoritesProvider>
+            </AuthProvider>
+          </NetworkProvider>
+        </ThemeProvider>
+        {import.meta.env.DEV && <ReactQueryDevtools initialIsOpen={false} />}
       </QueryClientProvider>
     </ErrorBoundary>
   );
 }
+
+export default App;
