@@ -701,5 +701,10 @@ For security vulnerabilities, follow the process in [SECURITY.md](./SECURITY.md)
 <!-- handsoff-issue-1714 -->
 - #1714: `CONTRACT_VERSION` is still 1 after many storage changes; define a versioned migration path
 
+<!-- handsoff-issue-1896 -->
+- #1896: Accessibility audit and fixes for checkout, wallet and dashboard flows
+
+<!-- handsoff-issue-1897 -->
+- #1897: Wallet page: unified activity feed of on-chain and in-app events
 <!-- handsoff-issue-1882 -->
 - #1882: Complete the Arabic and Swahili translations (ar is 62%, sw is 60% of en)
