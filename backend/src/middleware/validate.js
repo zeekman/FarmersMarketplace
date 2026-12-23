@@ -189,6 +189,14 @@ module.exports = {
           .number()
           .positive('max_source_amount must be a positive number')
           .optional(),
+        pay_asset: z.string().trim().min(1).optional(),
+        quote_id: z.string().trim().min(1).optional(),
+        quote_expires_at: z.string().optional(),
+        reward_tokens: z.coerce
+          .number()
+          .int()
+          .nonnegative('reward_tokens must be a non-negative integer')
+          .optional(),
         bundle_id: z.coerce
           .number()
           .int()

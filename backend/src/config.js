@@ -96,6 +96,9 @@ const EnvSchema = z.object({
 
   // DEX / order book
   USDC_ISSUER: z.string().default('GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'),
+  ALLOWED_PAY_ASSETS: z.string().optional(),
+  PATH_PAYMENT_SLIPPAGE_PCT: z.coerce.number().min(0).max(50).default(0.5),
+  PATH_QUOTE_TTL_SECONDS: z.coerce.number().int().positive().default(30),
 
   // Web Push
   WEB_PUSH_VAPID_PUBLIC_KEY: z.string().optional(),
@@ -174,6 +177,11 @@ const config = {
   rewardTokenCode: env.REWARD_TOKEN_CODE || 'FRT',
   rewardTokenIssuer: env.REWARD_TOKEN_ISSUER || null,
   usdcIssuer: env.USDC_ISSUER,
+  allowedPayAssets: env.ALLOWED_PAY_ASSETS
+    ? env.ALLOWED_PAY_ASSETS.split(',').map((s) => s.trim()).filter(Boolean)
+    : ['native', `USDC:${env.USDC_ISSUER}`],
+  pathPaymentSlippagePct: env.PATH_PAYMENT_SLIPPAGE_PCT,
+  pathQuoteTtlSeconds: env.PATH_QUOTE_TTL_SECONDS,
 
   // Origins / federation
   clientOrigin: env.CLIENT_ORIGIN,

@@ -258,39 +258,50 @@ async function getPathPaymentEstimate({ sourceAssetCode, sourceAssetIssuer, dest
       : new StellarSdk.Asset(sourceAssetCode, sourceAssetIssuer);
   const destAsset = StellarSdk.Asset.native();
   const paths = await server
-    .strictReceivePaths(sourceAsset, destAsset, String(parseFloat(destAmount).toFixed(7)))
+    .strictReceivePaths([sourceAsset], destAsset, String(parseFloat(destAmount).toFixed(7)))
     .call();
   if (!paths.records || paths.records.length === 0) {
     const e = new Error(`No payment path found from ${sourceAssetCode} to XLM`);
     e.code = 'no_path';
     throw e;
   }
-  const best = paths.records[0];
-  return { sourceAmount: parseFloat(best.source_amount), path: best.path };
+  const best = paths.records.reduce((lowest, candidate) => (
+    parseFloat(candidate.source_amount) < parseFloat(lowest.source_amount) ? candidate : lowest
+  ));
+  return { sourceAmount: parseFloat(best.source_amount), path: best.path || [] };
 }
 
 /**
  * Executes a path payment, letting the buyer pay in `sourceAssetCode` and the receiver get XLM.
- * @param {{ senderSecret: string, sourceAssetCode: string, sourceAssetIssuer?: string, sendMax: number|string, receiverPublicKey: string, destAmount: number|string, memo?: string }} params
+ * @param {{ senderSecret: string, sourceAssetCode: string, sourceAssetIssuer?: string, sendMax: number|string, receiverPublicKey: string, destAmount: number|string, path?: object[], memo?: string }} params
  * @returns {Promise<string>} Transaction hash
  */
-async function pathPayment({ senderSecret, sourceAssetCode, sourceAssetIssuer, sendMax, receiverPublicKey, destAmount, memo }) {
+async function pathPayment({ senderSecret, sourceAssetCode, sourceAssetIssuer, sendMax, receiverPublicKey, destAmount, path = [], memo }) {
   const keypair = StellarSdk.Keypair.fromSecret(senderSecret);
   const account = await server.loadAccount(keypair.publicKey());
   const sourceAsset =
     sourceAssetCode === 'XLM'
       ? StellarSdk.Asset.native()
       : new StellarSdk.Asset(sourceAssetCode, sourceAssetIssuer);
+  const hopAssets = Array.isArray(path)
+    ? path.map((hop) => (
+        hop.asset_type === 'native'
+          ? StellarSdk.Asset.native()
+          : new StellarSdk.Asset(hop.asset_code, hop.asset_issuer)
+      ))
+    : [];
+  const opParams = {
+    sendAsset: sourceAsset,
+    sendMax: parseFloat(sendMax).toFixed(7),
+    destination: receiverPublicKey,
+    destAsset: StellarSdk.Asset.native(),
+    destAmount: parseFloat(destAmount).toFixed(7),
+  };
+  if (hopAssets.length > 0) {
+    opParams.path = hopAssets;
+  }
   const tx = new StellarSdk.TransactionBuilder(account, { fee: StellarSdk.BASE_FEE, networkPassphrase })
-    .addOperation(
-      StellarSdk.Operation.pathPaymentStrictReceive({
-        sendAsset: sourceAsset,
-        sendMax: parseFloat(sendMax).toFixed(7),
-        destination: receiverPublicKey,
-        destAsset: StellarSdk.Asset.native(),
-        destAmount: parseFloat(destAmount).toFixed(7),
-      })
-    )
+    .addOperation(StellarSdk.Operation.pathPaymentStrictReceive(opParams))
     .addMemo(StellarSdk.Memo.text(memo || 'FarmersMarket'))
     .setTimeout(30)
     .build();
