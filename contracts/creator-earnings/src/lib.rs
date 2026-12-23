@@ -9,7 +9,7 @@
 //!
 //! Invariants (verified by deterministic boundary and invariant tests):
 //!   I1 — credited amount is always positive.
-//!   I2 — fee_bps is always ≤ MAX_FEE_BPS (10_000 = 100 %).
+//!   I2 — fee_bps is always ≤ MAX_FEE_BPS (500 = 5 %).
 //!   I3 — farmer_amount + fee_amount == total credited amount (no value created/destroyed).
 //!   I4 — balance never goes negative.
 //!   I5 — claim resets the balance for that token to zero.
@@ -29,17 +29,34 @@
 //! Data: `(creator: Address, token: Address, amount_claimed: i128)`
 //! Emitted whenever a creator claims their balance.
 //!
-//! ### upgrade
-//! Topic: `("creator_earnings", "upgrade")`
-//! Data: `()`
-//! Emitted whenever the contract is upgraded.
+//! ### upgrade_proposed
+//! Topic: `("creator_earnings", "upgrade_proposed")`
+//! Data: `(new_wasm_hash: BytesN<32>, eta: u64)`
+//! Emitted when the platform proposes a new WASM hash.
+//!
+//! ### upgrade_executed
+//! Topic: `("creator_earnings", "upgrade_executed")`
+//! Data: `(new_wasm_hash: BytesN<32>)`
+//! Emitted when a proposed upgrade is applied after the timelock.
+//!
+//! ### upgrade_cancelled
+//! Topic: `("creator_earnings", "upgrade_cancelled")`
+//! Data: `(new_wasm_hash: BytesN<32>)`
+//! Emitted when a pending upgrade proposal is cancelled.
 //!
 //! ## Upgrade
 //!
-//! The contract supports in-place upgrades via the `upgrade()` function, which is
-//! gated by platform authentication. This allows fixing bugs and security issues
-//! without requiring creators to migrate to a new contract address, preserving
-//! balance history and integrity.
+//! The contract supports in-place upgrades via a timelocked
+//! propose/execute/cancel flow, gated by platform authentication:
+//!
+//!   1. `propose_upgrade(new_wasm_hash)` records the hash and an ETA of
+//!      `now + UPGRADE_DELAY_SECS` (48 hours).
+//!   2. `execute_upgrade()` applies the WASM only once the ETA has passed.
+//!   3. `cancel_upgrade()` clears the pending proposal at any time.
+//!
+//! The delay gives creators time to exit before new code goes live. This allows
+//! fixing bugs and security issues without requiring creators to migrate to a
+//! new contract address, preserving balance history and integrity.
 //!
 //! ## Storage migration (#1800)
 //!
@@ -59,15 +76,14 @@ use soroban_sdk::{
     Env, Vec,
 };
 use fm_math::compute_fee as fm_compute_fee;
+use fm_math::{MAX_FEE_BPS, TTL_MAX, TTL_MIN};
 
 /// Maximum number of entries accepted by `batch_credit` in a single call —
 /// keeps the transaction under Stellar's operation limit.
 const MAX_BATCH_CREDIT: u32 = 20;
 const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
-
-/// The single documented platform fee cap, in basis points (100 %).
-/// Enforced by `credit()` and therefore by `batch_credit()` as well. (#1801)
-pub const MAX_FEE_BPS: u32 = 10_000;
+/// Timelock delay between proposing and executing a contract upgrade (48h).
+pub const UPGRADE_DELAY_SECS: u64 = 48 * 60 * 60;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -101,6 +117,10 @@ pub enum EarningsError {
     NoPendingAdmin = 10,
     /// The pending platform transfer has expired.
     AdminProposalExpired = 11,
+    /// There is no pending upgrade proposal.
+    NoPendingUpgrade = 12,
+    /// The pending upgrade's timelock has not elapsed yet.
+    UpgradeNotReady = 13,
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +153,16 @@ pub enum DataKey {
     LegacyBalance(Address),
     /// Legacy (version 1) token-agnostic lifetime earnings, only read by `migrate`.
     LegacyLifetimeEarned(Address),
+    /// Pending timelocked upgrade proposal.
+    PendingUpgrade,
+}
+
+/// A proposed contract upgrade awaiting its timelock ETA.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingUpgrade {
+    pub new_wasm_hash: BytesN<32>,
+    pub eta: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +204,26 @@ impl CreatorEarningsContract {
             / 10_000
     }
 
+    /// Extend the TTL of the contract's instance storage so configuration and
+    /// pause state are never archived. Called at the start of every
+    /// state-changing entrypoint.
+    fn bump_instance(env: &Env) {
+        env.storage().instance().extend_ttl(TTL_MIN, TTL_MAX);
+    }
+
+    /// Extend the TTL of a persistent balance entry. Called around every
+    /// read-modify-write of `DataKey::Balance` so an idle creator's balance is
+    /// never archived (which would make `balance()` read 0 and a later credit
+    /// overwrite the archived value).
+    fn bump_balance(env: &Env, key: &DataKey) {
+        env.storage().persistent().extend_ttl(key, TTL_MIN, TTL_MAX);
+    }
+
+    /// Extend the TTL of a persistent lifetime-earnings entry.
+    fn bump_lifetime(env: &Env, key: &DataKey) {
+        env.storage().persistent().extend_ttl(key, TTL_MIN, TTL_MAX);
+    }
+
     /// One-time initialization of the platform administrator.
     pub fn init(env: Env, platform: Address) -> Result<(), EarningsError> {
         if env.storage().instance().has(&DataKey::Initialized) {
@@ -182,11 +232,13 @@ impl CreatorEarningsContract {
         platform.require_auth();
         env.storage().instance().set(&DataKey::Platform, &platform);
         env.storage().instance().set(&DataKey::Initialized, &true);
+        Self::bump_instance(&env);
         Ok(())
     }
 
     /// Current platform proposes a replacement platform address.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let platform: Address = env
             .storage()
             .instance()
@@ -208,6 +260,7 @@ impl CreatorEarningsContract {
 
     /// Proposed platform accepts the transfer before its seven-day expiry.
     pub fn accept_admin(env: Env) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let pending: Address = env
             .storage()
             .instance()
@@ -234,6 +287,7 @@ impl CreatorEarningsContract {
     /// Admin-only: set the authorized caller permitted to invoke `credit()`
     /// (typically the escrow contract). Gated by the current platform address. (#959)
     pub fn set_authorized_caller(env: Env, authorized_caller: Address) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let platform: Address = env
             .storage()
             .instance()
@@ -250,6 +304,7 @@ impl CreatorEarningsContract {
     /// When paused, credit() and claim() return Paused error.
     /// balance() continues to work.
     pub fn set_paused(env: Env, paused: bool) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let platform: Address = env
             .storage()
             .instance()
@@ -268,6 +323,11 @@ impl CreatorEarningsContract {
     /// Balances are recorded per token, so the creator can only ever claim the
     /// asset that was credited.
     ///
+    /// `fee_bps` is capped at `MAX_FEE_BPS` (500 bps = 5 %), matching escrow's
+    /// own ceiling; values above the cap return `EarningsError::InvalidFeeBps`.
+    /// This is defence in depth against a misconfigured or compromised
+    /// authorized caller routing a farmer's payout to the platform. (#1802)
+    ///
     /// Returns `(farmer_amount, fee_amount)` for the caller's convenience.
     /// Emits a `credit` event on success.
     pub fn credit(
@@ -277,6 +337,7 @@ impl CreatorEarningsContract {
         amount: i128,
         fee_bps: u32,
     ) -> Result<(i128, i128), EarningsError> {
+        Self::bump_instance(&env);
         let paused: bool = env
             .storage()
             .instance()
@@ -321,16 +382,19 @@ impl CreatorEarningsContract {
         env.storage()
             .persistent()
             .set(&key, &(prev + farmer_amount));
+        Self::bump_balance(&env, &key);
 
         // Accumulate lifetime earnings (independent of claimable balance, never reset).
         let lifetime_key = DataKey::LifetimeEarned(creator.clone(), token.clone());
         let lifetime_prev: i128 = env.storage().persistent().get(&lifetime_key).unwrap_or(0);
         env.storage().persistent().set(&lifetime_key, &(lifetime_prev + farmer_amount));
+        Self::bump_lifetime(&env, &lifetime_key);
 
         // Accumulate the platform's claimable fee balance for this token.
         let platform_key = DataKey::Balance(platform, token.clone());
         let platform_prev: i128 = env.storage().persistent().get(&platform_key).unwrap_or(0);
         env.storage().persistent().set(&platform_key, &(platform_prev + fee_amount));
+        Self::bump_balance(&env, &platform_key);
 
         // Emit credit event.
         env.events().publish(
@@ -344,13 +408,15 @@ impl CreatorEarningsContract {
     /// Batch credit multiple `(creator, token, amount, fee_bps)` tuples in a single call.
     /// - At most `MAX_BATCH_CREDIT` (20) entries are accepted; otherwise
     ///   `EarningsError::BatchTooLarge`.
-    /// - Each credit is independent: a failing one emits
+    /// - Each credit is independent: a failing one (including one whose
+    ///   `fee_bps` exceeds `MAX_FEE_BPS`) emits
     ///   ("earnings", "batch_credit_error", creator) and the batch continues.
     /// - Returns one `(creator, succeeded)` pair per input entry, in order.
     pub fn batch_credit(
         env: Env,
         entries: Vec<(Address, Address, i128, u32)>,
     ) -> Result<Vec<(Address, bool)>, EarningsError> {
+        Self::bump_instance(&env);
         if entries.len() > MAX_BATCH_CREDIT as usize {
             return Err(EarningsError::BatchTooLarge);
         }
@@ -385,6 +451,7 @@ impl CreatorEarningsContract {
         creator: Address,
         token: Address,
     ) -> Result<i128, EarningsError> {
+        Self::bump_instance(&env);
         let paused: bool = env
             .storage()
             .instance()
@@ -407,6 +474,7 @@ impl CreatorEarningsContract {
         // atomic, so if the transfer fails (token paused/frozen, insufficient
         // contract balance) this write is reverted with the rest of the call.
         env.storage().persistent().set(&key, &0_i128);
+        Self::bump_balance(&env, &key);
 
         token::Client::new(&env, &token).transfer(
             &env.current_contract_address(),
@@ -574,7 +642,14 @@ impl CreatorEarningsContract {
     /// Only the current platform address can upgrade the contract.
     /// `new_wasm_hash` must not be all zeros.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EarningsError> {
+        Self::bump_instance(&env);
         let platform: Address = env.storage()
+    /// Admin-gated: propose a timelocked contract upgrade.
+    /// Only the current platform address can propose. `new_wasm_hash` must not
+    /// be all zeros. The upgrade becomes executable after `UPGRADE_DELAY_SECS`.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EarningsError> {
+        let platform: Address = env
+            .storage()
             .instance()
             .get(&DataKey::Platform)
             .ok_or(EarningsError::NotInitialised)?;
@@ -586,15 +661,81 @@ impl CreatorEarningsContract {
             return Err(EarningsError::InvalidWasmHash);
         }
 
-        // #1237 — confirmed: this always emits the documented
-        // ("creator_earnings", "upgrade") event on a successful upgrade.
-        // update_current_contract_wasm() only swaps the Wasm at the end of
-        // the top-level invocation (the rest of this call still runs old
-        // code), so publishing the event after it here does not let a
-        // listener observe the new code before the event, or vice versa.
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
-        env.events().publish(("creator_earnings", "upgrade"), ());
+        let eta = env.ledger().timestamp().saturating_add(UPGRADE_DELAY_SECS);
+        env.storage().instance().set(
+            &DataKey::PendingUpgrade,
+            &PendingUpgrade {
+                new_wasm_hash: new_wasm_hash.clone(),
+                eta,
+            },
+        );
+        env.events()
+            .publish(("creator_earnings", "upgrade_proposed"), (new_wasm_hash, eta));
         Ok(())
+    }
+
+    /// Admin-gated: execute a previously proposed upgrade once its ETA has passed.
+    pub fn execute_upgrade(env: Env) -> Result<(), EarningsError> {
+        let platform: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Platform)
+            .ok_or(EarningsError::NotInitialised)?;
+
+        platform.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EarningsError::NoPendingUpgrade)?;
+
+        if env.ledger().timestamp() < pending.eta {
+            return Err(EarningsError::UpgradeNotReady);
+        }
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+
+        // update_current_contract_wasm() only swaps the Wasm at the end of the
+        // top-level invocation (the rest of this call still runs old code), so
+        // publishing the event after it here does not let a listener observe
+        // the new code before the event, or vice versa.
+        env.deployer()
+            .update_current_contract_wasm(pending.new_wasm_hash.clone());
+        env.events().publish(
+            ("creator_earnings", "upgrade_executed"),
+            pending.new_wasm_hash,
+        );
+        Ok(())
+    }
+
+    /// Admin-gated: cancel a pending upgrade proposal.
+    pub fn cancel_upgrade(env: Env) -> Result<(), EarningsError> {
+        let platform: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Platform)
+            .ok_or(EarningsError::NotInitialised)?;
+
+        platform.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EarningsError::NoPendingUpgrade)?;
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.events().publish(
+            ("creator_earnings", "upgrade_cancelled"),
+            pending.new_wasm_hash,
+        );
+        Ok(())
+    }
+
+    /// Read-only: return the pending upgrade proposal, if any.
+    pub fn pending_upgrade(env: Env) -> Option<PendingUpgrade> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
     }
 
     /// Read-only view of the contract configuration. (CT-28)
@@ -608,7 +749,7 @@ impl CreatorEarningsContract {
         }
     }
 
-    /// The documented platform fee cap in basis points (100 %). (#1801)
+    /// The documented platform fee cap in basis points (5 %). (#1801, #1802)
     pub fn max_fee_bps(_env: Env) -> u32 {
         MAX_FEE_BPS
     }
@@ -627,23 +768,21 @@ impl CreatorEarningsContract {
 mod test {
     use super::*;
     use soroban_sdk::{testutils::Address as _, Address, Env};
+    use test_utils::{advance_ledgers, advance_time, create_sac_token, fund, setup_env};
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
+    /// Shared env setup: mock auths, register the contract, init the platform
+    /// and configure an authorized caller.
     fn setup() -> (Env, Address, Address, Address) {
-        let env = Env::default();
-        env.mock_all_auths();
+        let env = setup_env();
         let platform = Address::generate(&env);
-        let contract_id = env.register(CreatorEarningsContract, ());
-        env.as_contract(&contract_id, || {
-            CreatorEarningsContract::init(env.clone(), platform.clone())
-        });
         let authorized_caller = Address::generate(&env);
         let contract_id = env.register(CreatorEarningsContract, ());
-        CreatorEarningsContract::init(env.clone(), platform.clone(), authorized_caller.clone());
-        (env, platform, contract_id, authorized_caller)
         CreatorEarningsContract::init(env.clone(), platform.clone()).unwrap();
-        (env, platform, contract_id)
+        CreatorEarningsContract::set_authorized_caller(env.clone(), authorized_caller.clone())
+            .unwrap();
+        (env, platform, contract_id, authorized_caller)
     }
 
     fn credit(
@@ -687,13 +826,11 @@ mod test {
 
     #[test]
     fn claim_failed_transfer_keeps_balance() {
-        let env = Env::default();
-        env.mock_all_auths();
+        let env = setup_env();
         let contract_id = env.register(CreatorEarningsContract, ());
         // Real SAC; the contract holds 0 tokens, so the claim transfer fails.
-        let token = env
-            .register_stellar_asset_contract_v2(Address::generate(&env))
-            .address();
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
         let creator = Address::generate(&env);
         seed_balance(&env, &contract_id, creator.clone(), 500);
 
@@ -702,12 +839,42 @@ mod test {
         assert_eq!(balance(&env, &contract_id, creator), 500);
     }
 
+    // ── shared test-utils helpers ────────────────────────────────────────────
+
+    #[test]
+    fn claim_transfers_funded_balance_via_sac() {
+        let (env, _, contract_id, _) = setup();
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
+        let creator = Address::generate(&env);
+
+        credit(&env, &contract_id, creator.clone(), 1_000, 0).unwrap();
+        // Fund the earnings contract so the claim transfer can succeed.
+        fund(&env, &token, &contract_id, 1_000);
+
+        let claimed = claim(&env, &contract_id, creator.clone(), token.clone()).unwrap();
+        assert_eq!(claimed, 1_000);
+        assert_eq!(balance(&env, &contract_id, creator), 0);
+    }
+
+    #[test]
+    fn advance_time_and_ledgers_helpers_work() {
+        let env = setup_env();
+        let start_ts = env.ledger().timestamp();
+        let start_seq = env.ledger().sequence();
+
+        advance_time(&env, 60);
+        assert_eq!(env.ledger().timestamp(), start_ts + 60);
+
+        advance_ledgers(&env, 5);
+        assert_eq!(env.ledger().sequence(), start_seq + 5);
+    }
+
     // ── unit tests ───────────────────────────────────────────────────────────
 
     #[test]
     fn credit_zero_amount_returns_invalid_amount() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
         let result = credit(&env, &contract_id, creator, 0, 250);
         assert_eq!(result, Err(EarningsError::InvalidAmount));
@@ -715,8 +882,7 @@ mod test {
 
     #[test]
     fn credit_negative_amount_returns_invalid_amount() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
         let result = credit(&env, &contract_id, creator, -1, 250);
         assert_eq!(result, Err(EarningsError::InvalidAmount));
@@ -724,17 +890,90 @@ mod test {
 
     #[test]
     fn credit_fee_bps_over_10000_returns_invalid_fee_bps() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
         let result = credit(&env, &contract_id, creator, 1_000, 10_001);
         assert_eq!(result, Err(EarningsError::InvalidFeeBps));
     }
 
+    // ── #1802: platform fee cap matches escrow ───────────────────────────────
+
     #[test]
-    fn credit_accumulates_balance() {
+    fn credit_fee_bps_at_cap_succeeds() {
         let (env, _, contract_id) = setup();
         let (env, _, _, _) = setup();
+        let creator = Address::generate(&env);
+        let result = credit(&env, &contract_id, creator.clone(), 1_000, MAX_FEE_BPS);
+        assert_eq!(result, Ok((950, 50)));
+        assert_eq!(balance(&env, &contract_id, creator), 950);
+    }
+
+    #[test]
+    fn credit_fee_bps_over_cap_returns_invalid_fee_bps() {
+        let (env, _, contract_id) = setup();
+        let (env, _, _, _) = setup();
+        let creator = Address::generate(&env);
+        let result = credit(&env, &contract_id, creator, 1_000, MAX_FEE_BPS + 1);
+        assert_eq!(result, Err(EarningsError::InvalidFeeBps));
+    }
+
+    #[test]
+    fn batch_credit_over_cap_entry_fails_others_apply() {
+        let (env, _, contract_id) = setup();
+        let (env, _, _, _) = setup();
+        let alice = Address::generate(&env);
+        let bob = Address::generate(&env);
+        let charlie = Address::generate(&env);
+
+        let mut entries: Vec<(Address, i128, u32)> = Vec::new(&env);
+        entries.push_back((alice.clone(), 1_000, 0));
+        entries.push_back((bob.clone(), 1_000, MAX_FEE_BPS + 1)); // over cap
+        entries.push_back((charlie.clone(), 1_000, MAX_FEE_BPS));
+
+        let results = env.as_contract(&contract_id, || {
+            CreatorEarningsContract::batch_credit(env.clone(), entries)
+        }).unwrap();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results.get(0), (alice.clone(), true));
+        assert_eq!(results.get(1), (bob.clone(), false));
+        assert_eq!(results.get(2), (charlie.clone(), true));
+
+        assert_eq!(balance(&env, &contract_id, alice), 1_000);
+        assert_eq!(balance(&env, &contract_id, bob), 0);
+        assert_eq!(balance(&env, &contract_id, charlie), 950);
+    }
+
+    // ── #1803: TTL extension ─────────────────────────────────────────────────
+
+    #[test]
+    fn balance_survives_ttl_window_and_bump() {
+        let (env, _, contract_id) = setup();
+        let (env, _, _, _) = setup();
+        let creator = Address::generate(&env);
+
+        credit(&env, &contract_id, creator.clone(), 1_000, 0).unwrap();
+        assert_eq!(balance(&env, &contract_id, creator.clone()), 1_000);
+
+        // Advance the ledger past TTL_MIN so the entry would be archived
+        // without the bump performed by the next credit.
+        env.ledger().with_mut(|li| {
+            li.sequence_number = li.sequence_number.saturating_add(TTL_MIN + 1);
+        });
+
+        credit(&env, &contract_id, creator.clone(), 500, 0).unwrap();
+        assert_eq!(balance(&env, &contract_id, creator.clone()), 1_500);
+        assert_eq!(
+            env.as_contract(&contract_id, || {
+                CreatorEarningsContract::lifetime_earned(env.clone(), creator.clone())
+            }),
+            1_500
+        );
+    }
+
+    #[test]
+    fn credit_accumulates_balance() {
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
         credit(&env, &contract_id, creator.clone(), 1_000, 0).unwrap();
         credit(&env, &contract_id, creator.clone(), 500, 0).unwrap();
@@ -743,18 +982,17 @@ mod test {
 
     #[test]
     fn claim_zero_balance_returns_zero_balance_error() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let creator = Address::generate(&env);
-        let token = Address::generate(&env);
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
         let result = claim(&env, &contract_id, creator, token);
         assert_eq!(result, Err(EarningsError::ZeroBalance));
     }
 
     #[test]
     fn balance_unknown_creator_returns_zero() {
-        let (env, _, contract_id) = setup();
-        let (env, _, _, _) = setup();
+        let (env, _, contract_id, _) = setup();
         let stranger = Address::generate(&env);
         assert_eq!(balance(&env, &contract_id, stranger), 0);
     }
@@ -782,11 +1020,7 @@ mod test {
             (10_000, 9_999),
         ];
 
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         for &(amount, fee_bps) in cases {
             let creator = Address::generate(&env);
@@ -807,11 +1041,7 @@ mod test {
         let amounts: &[i128] = &[1, 100, 999, 1_000_000, i128::MAX / 10_000];
         let fee_bps_vals: &[u32] = &[0, 1, 250, 5_000, 9_999, 10_000];
 
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         for &amount in amounts {
             for &fee_bps in fee_bps_vals {
@@ -828,11 +1058,7 @@ mod test {
     fn prop_invalid_fee_bps_always_rejected() {
         let invalid_bps: &[u32] = &[10_001, 10_002, 20_000, u32::MAX];
 
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         for &fee_bps in invalid_bps {
             let creator = Address::generate(&env);
@@ -850,11 +1076,7 @@ mod test {
     fn prop_invalid_amount_always_rejected() {
         let invalid_amounts: &[i128] = &[0, -1, -1_000, i128::MIN];
 
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         for &amount in invalid_amounts {
             let creator = Address::generate(&env);
@@ -874,11 +1096,7 @@ mod test {
         // We test the balance-reset logic without a real token transfer by
         // directly manipulating storage (mirrors how the escrow sibling tests
         // work) and then verifying the error path.
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         let creator = Address::generate(&env);
 
@@ -894,7 +1112,8 @@ mod test {
         assert_eq!(balance(&env, &contract_id, creator.clone()), 0);
 
         // I6 — second claim must fail.
-        let token = Address::generate(&env);
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
         let result = claim(&env, &contract_id, creator, token);
         assert_eq!(result, Err(EarningsError::ZeroBalance));
     }
@@ -902,11 +1121,7 @@ mod test {
     /// I3 (boundary) — fee_bps = 10_000 means farmer gets 0, fee gets all.
     #[test]
     fn prop_full_fee_farmer_gets_zero() {
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         let creator = Address::generate(&env);
         let (farmer_amount, fee_amount) =
@@ -921,11 +1136,7 @@ mod test {
     /// I3 (boundary) — fee_bps = 0 means farmer gets all, fee gets 0.
     #[test]
     fn prop_zero_fee_farmer_gets_all() {
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         let creator = Address::generate(&env);
         let amount: i128 = 5_000;
@@ -940,11 +1151,7 @@ mod test {
     /// Multiple creators are independent — crediting one does not affect another.
     #[test]
     fn prop_creators_are_independent() {
-        let (env, _, contract_id) = setup();
-        let env = Env::default();
-        env.mock_all_auths();
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env), Address::generate(&env));
-        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let (env, _, contract_id, _) = setup();
 
         let alice = Address::generate(&env);
         let bob = Address::generate(&env);
@@ -1509,39 +1716,110 @@ mod test {
         assert_eq!(result.unwrap(), 1_000);
     }
 
-    // ── #964: upgrade() function ────────────────────────────────────────────
+    // ── #1821: timelocked upgrade ───────────────────────────────────────────
 
-    /// #964: upgrade() requires platform auth.
+    /// propose_upgrade() rejects the zero hash.
     #[test]
-    fn upgrade_requires_platform_auth() {
-        let (env, _platform, _) = setup();
-        let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
-
-        // With mock_all_auths, this should succeed.
-        let result = CreatorEarningsContract::upgrade(env.clone(), fake_hash.clone());
-        assert!(result.is_ok());
-    }
-
-    /// #964: upgrade() rejects zero hash.
-    #[test]
-    fn upgrade_rejects_zero_hash() {
-        let (env, _platform, _) = setup();
+    fn propose_upgrade_rejects_zero_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
         let zero_hash = BytesN::<32>::from_array(&env, &[0u8; 32]);
 
-        let result = CreatorEarningsContract::upgrade(env, zero_hash);
+        let result = CreatorEarningsContract::propose_upgrade(env, zero_hash);
         assert_eq!(result, Err(EarningsError::InvalidWasmHash));
     }
 
-    /// #964: upgrade() fails if contract not initialized.
+    /// propose_upgrade() fails if the contract is not initialized.
     #[test]
-    fn upgrade_fails_if_not_initialized() {
+    fn propose_upgrade_fails_if_not_initialized() {
         let env = Env::default();
         env.mock_all_auths();
         env.register(CreatorEarningsContract, ());
-
         let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
 
-        let result = CreatorEarningsContract::upgrade(env, fake_hash);
+        let result = CreatorEarningsContract::propose_upgrade(env, fake_hash);
         assert_eq!(result, Err(EarningsError::NotInitialised));
+    }
+
+    /// execute_upgrade() fails when there is no pending proposal.
+    #[test]
+    fn execute_upgrade_without_proposal_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+
+        let result = CreatorEarningsContract::execute_upgrade(env);
+        assert_eq!(result, Err(EarningsError::NoPendingUpgrade));
+    }
+
+    /// execute_upgrade() fails before the timelock ETA has elapsed.
+    #[test]
+    fn execute_upgrade_before_delay_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
+
+        CreatorEarningsContract::propose_upgrade(env.clone(), fake_hash.clone()).unwrap();
+
+        // Still inside the delay window.
+        env.ledger().set_timestamp(UPGRADE_DELAY_SECS - 1);
+        let result = CreatorEarningsContract::execute_upgrade(env.clone());
+        assert_eq!(result, Err(EarningsError::UpgradeNotReady));
+
+        // Proposal is still pending after the failed attempt.
+        let pending = CreatorEarningsContract::pending_upgrade(env).unwrap();
+        assert_eq!(pending.new_wasm_hash, fake_hash);
+    }
+
+    /// execute_upgrade() succeeds once the timelock ETA has passed and clears
+    /// the pending proposal.
+    #[test]
+    fn execute_upgrade_after_delay_succeeds() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
+
+        CreatorEarningsContract::propose_upgrade(env.clone(), fake_hash.clone()).unwrap();
+        let pending = CreatorEarningsContract::pending_upgrade(env.clone()).unwrap();
+        assert_eq!(pending.eta, UPGRADE_DELAY_SECS);
+
+        env.ledger().set_timestamp(UPGRADE_DELAY_SECS);
+        let result = CreatorEarningsContract::execute_upgrade(env.clone());
+        assert!(result.is_ok());
+        assert!(CreatorEarningsContract::pending_upgrade(env).is_none());
+    }
+
+    /// cancel_upgrade() clears the pending proposal so it can no longer execute.
+    #[test]
+    fn cancel_upgrade_clears_proposal() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
+
+        CreatorEarningsContract::propose_upgrade(env.clone(), fake_hash).unwrap();
+        assert!(CreatorEarningsContract::pending_upgrade(env.clone()).is_some());
+
+        CreatorEarningsContract::cancel_upgrade(env.clone()).unwrap();
+        assert!(CreatorEarningsContract::pending_upgrade(env.clone()).is_none());
+
+        // After the delay, execution must fail because the proposal is gone.
+        env.ledger().set_timestamp(UPGRADE_DELAY_SECS);
+        let result = CreatorEarningsContract::execute_upgrade(env);
+        assert_eq!(result, Err(EarningsError::NoPendingUpgrade));
+    }
+
+    /// cancel_upgrade() fails when there is no pending proposal.
+    #[test]
+    fn cancel_upgrade_without_proposal_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+
+        let result = CreatorEarningsContract::cancel_upgrade(env);
+        assert_eq!(result, Err(EarningsError::NoPendingUpgrade));
     }
 }

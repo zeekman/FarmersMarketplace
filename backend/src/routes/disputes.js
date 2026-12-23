@@ -2,6 +2,7 @@ const router = require('express').Router();
 const db = require('../db/schema');
 const auth = require('../middleware/auth');
 const validate = require('../middleware/validate');
+const { disputeLimit } = require('../middleware/userRateLimits');
 const { sendDisputeOpenedEmail, sendDisputeResolvedEmail } = require('../utils/mailer');
 const { burnRewardTokens } = require('../utils/stellar');
 const { invokeEscrowContract } = require('../utils/stellar-contracts');
@@ -95,7 +96,7 @@ async function serializeDispute(dispute, party) {
 }
 
 // POST /api/disputes — buyer files a dispute on a paid order
-router.post('/', auth, validate.dispute, async (req, res, next) => {
+router.post('/', auth, validate.dispute, disputeLimit, async (req, res, next) => {
   try {
     if (req.user.role !== 'buyer')
       return res.status(403).json({ error: 'Only buyers can file disputes' });

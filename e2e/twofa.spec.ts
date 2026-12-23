@@ -253,9 +253,11 @@ test.describe('2FA TOTP setup and verification (#1048)', () => {
     ).toBeVisible({ timeout: 10_000 });
 
     // ── Disable via the UI ─────────────────────────────────────────────────
-    // handleDisable() calls window.confirm — accept the dialog automatically
-    page.once('dialog', (dialog) => dialog.accept());
+    // Disabling needs the password and a current code, then an in-page confirm.
+    await page.fill('#disable-2fa-password', PASS);
+    await page.fill('#disable-2fa-code', speakeasy.totp({ secret, encoding: 'base32' }));
     await page.locator('button:has-text("Disable 2FA")').first().click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Disable 2FA' }).click();
 
     // After disabling the component shows: setMsg({ text: '2FA disabled' })
     // and sets enabled=false — which re-renders the disabled-state banner.

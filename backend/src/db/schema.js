@@ -60,7 +60,12 @@ if (USE_POSTGRES) {
 
   const normalizeResult = (result) => {
     if (result.rows && Array.isArray(result.rows)) {
-      result.rows = result.rows.map((row) => normalizeBooleans(row));
+      result.rows = result.rows.map((row) => {
+        const normalized = normalizeBooleans(row);
+        // Index data: large, and otherwise sent to clients by every SELECT p.*
+        if (normalized) delete normalized.search_vector;
+        return normalized;
+      });
     }
     return result;
   };

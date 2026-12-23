@@ -3,6 +3,8 @@ const { findIncomingPaymentsByMemo } = require('../utils/stellar');
 const logger = require('../logger');
 const { sendLowStockAlert } = require('../utils/mailer');
 const { broadcastStockUpdate } = require('../utils/stockUpdates');
+const { broadcastOrderUpdate } = require('../utils/orderUpdates');
+const { mapEscrowError, isEscrowSuccess } = require('../services/escrowErrors');
 
 const POLL_INTERVAL_MS = parseInt(process.env.CONFIRM_PAYMENTS_INTERVAL_MS || '15000', 10);
 const TIMEOUT_MS = 60000;
@@ -15,7 +17,7 @@ const PAYMENT_EXPIRY_MS = 30 * 60 * 1000;
  */
 async function confirmPendingOrders() {
   const { rows: pendingOrders } = await db.query(
-    `SELECT o.id, o.total_price, o.stellar_memo, o.quantity, o.product_id, o.created_at,
+    `SELECT o.id, o.buyer_id, o.total_price, o.stellar_memo, o.quantity, o.product_id, o.created_at,
             p.farmer_id, u.stellar_public_key AS farmer_public_key
      FROM orders o
      JOIN products p ON p.id = o.product_id
@@ -74,6 +76,7 @@ async function confirmPendingOrders() {
             );
 
         if (!update.rowCount) continue;
+        broadcastOrderUpdate(order.buyer_id, order.id, txHash ? 'paid' : 'failed');
         if (txHash) {
           logger.info('[confirm] SEP-0007 order payment confirmed', {
             orderId: order.id,
@@ -98,7 +101,33 @@ async function confirmPendingOrders() {
   }
 }
 
-module.exports = { confirmPendingOrders, POLL_INTERVAL_MS };
+/**
+ * Interprets the `Vec<(u64, u32)>` returned by the escrow contract's
+ * `batch_release(order_ids)`: `0` means success, any other value is the
+ * `EscrowError` discriminant. Logs one line per order and returns the
+ * mapped outcomes so callers can act on failures.
+ */
+function processBatchReleaseResults(results) {
+  const outcomes = [];
+  for (const [orderId, code] of results) {
+    if (isEscrowSuccess(code)) {
+      logger.info('[confirm] batch_release succeeded', { orderId, code });
+      outcomes.push({ orderId, code, ok: true });
+      continue;
+    }
+    const mapped = mapEscrowError(code);
+    logger.error('[confirm] batch_release failed', {
+      orderId,
+      code,
+      errorCode: mapped.code,
+      errorMessage: mapped.message,
+    });
+    outcomes.push({ orderId, code, ok: false, error: mapped });
+  }
+  return outcomes;
+}
+
+module.exports = { confirmPendingOrders, POLL_INTERVAL_MS, processBatchReleaseResults };
 async function publishStockUpdate(order) {
   try {
     const { rows } = await db.query(
@@ -157,4 +186,4 @@ function start() {
   return timer;
 }
 
-module.exports = { start, confirmPendingOrders };
+module.exports = { start, confirmPendingOrders, processBatchReleaseResults };
