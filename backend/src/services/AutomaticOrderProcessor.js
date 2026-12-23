@@ -13,6 +13,7 @@ const { invokeEscrowContract } = require('../utils/stellar-contracts');
 const { sendOrderEmails } = require('../utils/mailer');
 const logger = require('../logger');
 const { decryptUserSecretKey } = require('../utils/crypto');
+const escrowErrors = require('./escrowErrors');
 
 // Default escrow timeout for automatic (waitlist) orders: 7 days from deposit.
 const DEFAULT_ESCROW_TIMEOUT_DAYS = 7;
@@ -754,6 +755,77 @@ Farmers Marketplace`;
         code: 'INTERNAL_ERROR',
       };
     }
+  }
+
+  /**
+   * Interpret the per-order status codes returned by the escrow contract's
+   * `batch_release(order_ids) -> Vec<(u64, u32)>` call.
+   *
+   * `0` means success; any other value is the `EscrowError` discriminant and is
+   * mapped to a human-readable code/message via `services/escrowErrors.js`.
+   *
+   * @param {Array<[number|string, number]>} results - `[orderId, code]` pairs
+   * @returns {{successes: Array<{orderId: number, code: number}>, failures: Array<{orderId: number, code: number, errorCode: string, message: string}>}}
+   */
+  interpretBatchReleaseResults(results) {
+    const successes = [];
+    const failures = [];
+
+    for (const entry of results || []) {
+      const orderId = Number(Array.isArray(entry) ? entry[0] : entry.orderId);
+      const code = Number(Array.isArray(entry) ? entry[1] : entry.code);
+
+      if (code === 0) {
+        successes.push({ orderId, code });
+        continue;
+      }
+
+      const mapped = escrowErrors.mapEscrowErrorCode(code);
+      failures.push({
+        orderId,
+        code,
+        errorCode: mapped.code,
+        message: mapped.message,
+      });
+    }
+
+    return { successes, failures };
+  }
+
+  /**
+   * Log per-order outcomes of a `batch_release` call, translating each status
+   * code through `services/escrowErrors.js`.
+   *
+   * @param {Array<[number|string, number]>} results - `[orderId, code]` pairs
+   * @returns {{successes: Array, failures: Array, paused: boolean}}
+   */
+  logBatchReleaseResults(results) {
+    const { successes, failures } = this.interpretBatchReleaseResults(results);
+
+    for (const ok of successes) {
+      logger.info('[AutomaticOrderProcessor] batch_release succeeded', {
+        orderId: ok.orderId,
+        code: ok.code,
+      });
+    }
+
+    for (const failure of failures) {
+      logger.error('[AutomaticOrderProcessor] batch_release failed', {
+        orderId: failure.orderId,
+        code: failure.code,
+        errorCode: failure.errorCode,
+        message: failure.message,
+      });
+    }
+
+    const paused = failures.some((f) => f.errorCode === 'ESCROW_PAUSED');
+    if (paused) {
+      logger.error('[AutomaticOrderProcessor] batch_release blocked: escrow contract is paused', {
+        code: 'ESCROW_PAUSED',
+      });
+    }
+
+    return { successes, failures, paused };
   }
 
   /**

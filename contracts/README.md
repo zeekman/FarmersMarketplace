@@ -28,11 +28,17 @@ Current state: **escrow does not call `credit`.** `deploy.sh` sets escrow as cre
 
 ## Rules that hold on either path
 
-- Fee is basis points, `0..=10_000`; `InvalidFeeBps` otherwise.
+- Fee is basis points, capped at the shared `MAX_FEE_BPS = 500` (5%) constant from `fm-math`; both escrow and creator-earnings enforce it and return `InvalidFeeBps` above 500.
 - `farmer + fee == gross` for every credit (no value created or destroyed).
 - A creator cannot be the platform address (`CreatorIsPlatform`), because both share the balance key space.
 - `credit` and `claim` are rejected while paused (`Paused`).
 - `claim` on a zero balance returns `ZeroBalance`.
+
+## TTL policy
+
+`creator-earnings` stores `Balance` and `LifetimeEarned` in `persistent()` storage and extends their TTL on every read-modify-write, using the shared `TTL_MIN` / `TTL_MAX` constants (the same ones escrow uses). Instance storage TTL is extended on every state-changing entrypoint (`credit`, `batch_credit`, `claim`, `set_paused`, and the admin functions).
+
+Persistent entries that are never bumped are archived once their TTL runs out; reads then fall back to `0` and a later `credit` would overwrite the archived balance instead of adding to it. An off-chain keeper (analogous to the backend `escrowTtlKeeper` job) is expected to bump long-lived creator entries before expiry so balances are never archived.
 
 ## Open decisions before wiring escrow → `credit`
 

@@ -182,9 +182,7 @@ pub fn decrease_rate_per_second(
 
     // 4. Persist the updated stream.
     env.storage().persistent().set(&key, &stream);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, crate::TTL_MIN, crate::TTL_MAX);
+    crate::storage::extend_stream_ttl(env, &key);
 
     // Return surplus so the caller knows how much to transfer back.
     surplus
@@ -271,11 +269,7 @@ pub fn create_stream(
     env.storage()
         .persistent()
         .set(&StreamKey::Stream(stream_id), &stream);
-    env.storage().persistent().extend_ttl(
-        &StreamKey::Stream(stream_id),
-        crate::TTL_MIN,
-        crate::TTL_MAX,
-    );
+    crate::storage::extend_stream_ttl(env, &StreamKey::Stream(stream_id));
 
     // Emit StreamCreated event.
     env.events().publish(
@@ -344,9 +338,7 @@ pub fn withdraw(env: &Env, stream_id: u64, token: &Address, recipient: &Address)
 
     // Persist updated stream.
     env.storage().persistent().set(&key, &stream);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, crate::TTL_MIN, crate::TTL_MAX);
+    crate::storage::extend_stream_ttl(env, &key);
 
     // Emit Withdrawn event.
     env.events().publish(
@@ -398,9 +390,7 @@ pub fn cancel_stream(env: &Env, stream_id: u64, token: &Address) -> i128 {
 
     // Persist updated stream.
     env.storage().persistent().set(&key, &stream);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, crate::TTL_MIN, crate::TTL_MAX);
+    crate::storage::extend_stream_ttl(env, &key);
 
     // Refund unaccrued remainder to sender.
     if unaccrued > 0 {
@@ -489,9 +479,7 @@ pub fn increase_rate_per_second(
 
     // Persist the updated stream.
     env.storage().persistent().set(&key, &stream);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, crate::TTL_MIN, crate::TTL_MAX);
+    crate::storage::extend_stream_ttl(env, &key);
 
     // Emit RateIncreased event.
     env.events().publish(
@@ -556,9 +544,7 @@ pub fn top_up(
 
     // Persist the updated stream.
     env.storage().persistent().set(&key, &stream);
-    env.storage()
-        .persistent()
-        .extend_ttl(&key, crate::TTL_MIN, crate::TTL_MAX);
+    crate::storage::extend_stream_ttl(env, &key);
 
     // Emit TopUp event.
     env.events().publish(
@@ -572,6 +558,9 @@ pub fn top_up(
 
 // ---------------------------------------------------------------------------
 // Unit tests — issue #405 acceptance criteria
+//
+// The tests live in `src/tests/stream.rs` so that the module split stays
+// consistent across the crate.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -582,7 +571,13 @@ mod tests {
         Address, Env,
     };
 
-    fn make_stream(env: &Env, rate: i128, deposit: i128, start: u64, end: u64) -> PaymentStream {
+    pub(crate) fn make_stream(
+        env: &Env,
+        rate: i128,
+        deposit: i128,
+        start: u64,
+        end: u64,
+    ) -> PaymentStream {
         PaymentStream {
             sender: Address::generate(env),
             recipient: Address::generate(env),
@@ -1283,7 +1278,12 @@ mod tests {
         pub fn transfer(_env: Env, _from: Address, _to: Address, _amount: i128) {}
     }
 
-    fn store_active_stream(env: &Env, id: u64, sender: &Address, recipient: &Address) {
+    pub(crate) fn store_active_stream(
+        env: &Env,
+        id: u64,
+        sender: &Address,
+        recipient: &Address,
+    ) {
         let stream = PaymentStream {
             sender: sender.clone(),
             recipient: recipient.clone(),
@@ -1372,7 +1372,7 @@ mod tests {
 
     use proptest::prelude::*;
 
-    fn prop_config() -> ProptestConfig {
+    pub(crate) fn prop_config() -> ProptestConfig {
         let cases = std::env::var("PROPTEST_CASES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1381,7 +1381,7 @@ mod tests {
     }
 
     #[derive(Clone, Debug)]
-    enum Op {
+    pub(crate) enum Op {
         Advance(u64),
         Withdraw,
         TopUp(i128),
@@ -1392,7 +1392,7 @@ mod tests {
         Cancel,
     }
 
-    fn op_strategy() -> impl Strategy<Value = Op> {
+    pub(crate) fn op_strategy() -> impl Strategy<Value = Op> {
         prop_oneof![
             (0u64..40).prop_map(Op::Advance),
             Just(Op::Withdraw),
@@ -1403,7 +1403,7 @@ mod tests {
         ]
     }
 
-    fn load(env: &Env, id: u64) -> PaymentStream {
+    pub(crate) fn load(env: &Env, id: u64) -> PaymentStream {
         env.storage().persistent().get(&StreamKey::Stream(id)).unwrap()
     }
 

@@ -11,7 +11,6 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 ed25519-dalek = "2"
-soroban-sdk = { version = "=22.0.0", features = ["testutils"] }
 soroban-sdk = { version = "=23.0.0", features = ["testutils"] }
 soroban-escrow = { path = "..", features = ["testutils"] }
 
@@ -22,6 +21,27 @@ members = ["."]
 [[bin]]
 name = "escrow_ops"
 path = "fuzz_targets/escrow_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_resolve_dispute"
+path = "fuzz_targets/fuzz_resolve_dispute.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_multisig_release"
+path = "fuzz_targets/fuzz_multisig_release.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_release_to_stream"
+path = "fuzz_targets/fuzz_release_to_stream.rs"
 test = false
 doc = false
 bench = false

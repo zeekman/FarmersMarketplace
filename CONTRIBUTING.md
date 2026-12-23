@@ -133,11 +133,11 @@ CI runs the same suite sharded across the three browsers (`.github/workflows/e2e
 All of the following must pass before opening a PR:
 
 ```bash
-# Format check
-cargo fmt --check
+# Format check (run from the contracts workspace root)
+cargo fmt --all -- --check
 
-# Clippy (zero warnings policy)
-cargo clippy -- -D warnings
+# Clippy (zero warnings policy, all targets in the workspace)
+cargo clippy --workspace --all-targets -- -D warnings
 
 # Dependency audit
 cargo audit
@@ -192,8 +192,8 @@ chore(deps): bump soroban-sdk from 21.0.0 to 22.0.0
 Before marking a PR ready for review:
 
 - [ ] All tests pass (`cargo test --all-features` / `npm test`)
-- [ ] No new Clippy warnings (`cargo clippy -- -D warnings`)
-- [ ] Code is formatted (`cargo fmt --check`)
+- [ ] No new Clippy warnings (`cargo clippy --workspace --all-targets -- -D warnings`, run from the `contracts` workspace root)
+- [ ] Code is formatted (`cargo fmt --all -- --check`, run from the `contracts` workspace root)
 - [ ] Dependencies are audited (`cargo audit`)
 - [ ] `CHANGELOG.md` entry added under `[Unreleased]`
 - [ ] PR description links the issue being closed (`Closes #NNN`)
@@ -207,6 +207,7 @@ Configure `main` branch protection to require these checks before merging:
 
 - `Backend Tests` (job in `.github/workflows/ci.yml`), which runs the `node --check` syntax gate over `backend/src`, the restricted ESLint rules (`no-dupe-keys`, `no-redeclare`, `no-unreachable`, `no-dupe-class-members`), the server boot gate (polls `GET /api/v1/health` on an in-memory SQLite DB until 200 within 30 s), and the backend tests.
 - `Contracts (fmt, clippy, test, wasm)` (the consolidated `contracts-workspace` matrix entry), which runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, the release WASM build and the escrow error-code / WASM-hash checks across the `contracts/` workspace.
+- `Contracts (fmt, clippy, test, wasm)` (all four matrix entries: `contracts-workspace`, `contract-escrow`, `contract-reward-token`, `contract-carbon-offset`), which runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test`, the release WASM build and the escrow error-code / WASM-hash checks. Both lint gates must pass before a PR can merge.
 
 ---
 
