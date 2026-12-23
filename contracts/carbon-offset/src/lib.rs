@@ -38,6 +38,7 @@ pub enum CarbonError {
     InvalidWasmHash = 9,
     NoPendingUpgrade = 10,
     UpgradeNotReady = 11,
+    OffsetVoided = 12,
     InvalidAmount = 12,
     VerificationPending = 13,
 }
@@ -258,6 +259,15 @@ impl CarbonOffsetContract {
 
     pub fn amend_offset(env: Env, order_id: u64, kg_co2: i128) -> Result<(), CarbonError> {
         Self::require_admin(&env)?;
+        let mut record: OffsetRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Offset(order_id))
+            .ok_or(CarbonError::NoOffset)?;
+        if record.voided {
+            return Err(CarbonError::OffsetVoided);
+        }
+        let old_kg = record.kg_co2;
         let (verifier, approved_kg): (Address, i128) = env
             .storage()
             .persistent()
@@ -269,17 +279,14 @@ impl CarbonOffsetContract {
         env.storage()
             .persistent()
             .remove(&DataKey::Verification(order_id));
-        env.storage().persistent().set(
-            &DataKey::Offset(order_id),
-            &OffsetRecord {
-                order_id,
-                kg_co2,
-                verifier,
-                voided: false,
-            },
-        );
+        record.kg_co2 = kg_co2;
+        record.verifier = verifier;
+        record.voided = false;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Offset(order_id), &record);
         env.events()
-            .publish((Symbol::new(&env, "offset_amended"), order_id), kg_co2);
+            .publish((Symbol::new(&env, "offset_amended"), order_id), (old_kg, kg_co2));
         Ok(())
     }
 

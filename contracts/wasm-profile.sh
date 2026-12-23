@@ -5,10 +5,15 @@
 # Usage:
 #   contracts/wasm-profile.sh                    # print {crate: bytes} JSON
 #   contracts/wasm-profile.sh --check BASELINE   # print markdown table; exit 1 on budget breach
+#   contracts/wasm-profile.sh --update           # rebuild and rewrite BASELINE from measured sizes
 #
 # Budgets: a crate fails if it grows more than WASM_MAX_GROWTH_PCT over BASELINE, or if its
-# optimised size exceeds SOROBAN_CONTRACT_WASM_LIMIT_BYTES minus the safety margin.
-# Raising the baseline is done in the PR that justifies the growth.
+# optimised size exceeds SOROBAN_CONTRACT_WASM_LIMIT_BYTES minus the safety margin. A crate
+# above SOROBAN_CONTRACT_WASM_LIMIT_BYTES itself always fails, regardless of the baseline.
+#
+# `contracts/wasm-sizes.json` must only be updated via `contracts/wasm-profile.sh --update`
+# (never by hand). Raising the baseline is done in the PR that justifies the growth.
+=======
 
 set -euo pipefail
 
@@ -36,9 +41,23 @@ rustup target list --installed 2>/dev/null | grep -q "$TARGET" || {
 }
 
 BASELINE=""
-if [ "${1:-}" = "--check" ]; then
-  BASELINE="${2:?usage: wasm-profile.sh --check BASELINE_JSON}"
-fi
+UPDATE=0
+case "${1:-}" in
+  --check)
+    BASELINE="${2:?usage: wasm-profile.sh --check BASELINE_JSON}"
+    ;;
+  --update)
+    UPDATE=1
+    BASELINE="${2:-$ROOT/contracts/wasm-sizes.json}"
+    ;;
+  "")
+    ;;
+  *)
+    echo "ERROR: unknown argument: $1" >&2
+    echo "usage: wasm-profile.sh [--check BASELINE_JSON | --update [BASELINE_JSON]]" >&2
+    exit 2
+    ;;
+esac
 
 profile_contract "soroban-escrow" "soroban_escrow" "SOROBAN_ESCROW"
 profile_contract "creator-earnings" "creator_earnings" "CREATOR_EARNINGS"
@@ -63,10 +82,12 @@ for spec in "${CRATES[@]}"; do
   echo "$key $(wc -c < "$TMP/$key.wasm" | tr -d '[:space:]')" >> "$TMP/sizes"
 done
 
-python3 - "$TMP/sizes" "$BASELINE" "$BUDGET_BYTES" "$MAX_GROWTH_PCT" <<'PY'
+python3 - "$TMP/sizes" "$BASELINE" "$BUDGET_BYTES" "$MAX_GROWTH_PCT" "$LIMIT_BYTES" "$UPDATE" <<'PY'
 import json, sys
 
-sizes_path, baseline_path, budget, max_growth = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+sizes_path, baseline_path, budget, max_growth, limit, update = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6] == "1"
+)
 sizes = {}
 with open(sizes_path) as f:
     for line in f:
@@ -74,6 +95,20 @@ with open(sizes_path) as f:
         sizes[key] = int(size)
 
 if not baseline_path:
+    print(json.dumps(sizes, indent=2, sort_keys=True))
+    sys.exit(0)
+
+if update:
+    # Hard network limit still applies when regenerating the baseline.
+    over_limit = [k for k in sorted(sizes) if sizes[k] > limit]
+    if over_limit:
+        for key in over_limit:
+            print(f"ERROR: `{key}` is {sizes[key]:,} bytes, over the network max of {limit:,} bytes.", file=sys.stderr)
+        sys.exit(1)
+    with open(baseline_path, "w") as f:
+        json.dump(sizes, f, indent=2, sort_keys=True)
+        f.write("\n")
+    print(f"Updated {baseline_path} via contracts/wasm-profile.sh --update")
     print(json.dumps(sizes, indent=2, sort_keys=True))
     sys.exit(0)
 
@@ -93,7 +128,9 @@ for key in sorted(sizes):
         rows.append(f"| {key} | {old:,} | {cur:,} | {cur - old:+,} ({pct:+.2f}%) |")
         if cur * 100 > old * (100 + max_growth):
             failures.append(f"`{key}` grew {pct:.2f}% (limit {max_growth}%).")
-    if cur > budget:
+    if cur > limit:
+        failures.append(f"`{key}` is {cur:,} bytes, over the network max contract size of {limit:,} bytes.")
+    elif cur > budget:
         failures.append(f"`{key}` is {cur:,} bytes, over the budget of {budget:,} bytes.")
 for key in sorted(set(baseline) - set(sizes)):
     failures.append(f"`{key}` is in the baseline but was not built; remove it from `contracts/wasm-sizes.json`.")
