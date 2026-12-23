@@ -291,7 +291,8 @@ export const api = {
   deleteProduct: (id) => request(`/products/${id}`, { method: 'DELETE' }),
   updateProduct: (id, body) => request(`/products/${id}`, { method: 'PATCH', body }),
   getProductReviews: (id) => request(`/products/${id}/reviews`),
-  searchProducts: (q) => request(`/products/search?q=${encodeURIComponent(q)}`),
+  searchProducts: (q, lang) =>
+    request(`/products/search?q=${encodeURIComponent(q)}${lang ? `&lang=${encodeURIComponent(lang)}` : ''}`),
   getBundles: () => request('/bundles'),
   createBundle: (body) => request('/bundles', { method: 'POST', body }),
   deleteBundle: (id) => request(`/bundles/${id}`, { method: 'DELETE' }),

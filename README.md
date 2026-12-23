@@ -93,6 +93,7 @@ During `SIGTERM`/`SIGINT`, the backend stops accepting new requests, sends a `sh
 | POST   | /api/auth/register                       | —      | Register user                                                      |
 | POST   | /api/auth/login                          | —      | Login                                                              |
 | GET    | /api/products                            | —      | Browse all products                                                |
+| GET    | /api/products/search?q=&lang=            | —      | Full-text product search (see below)                               |
 | GET    | /api/products/:id                        | —      | Product detail                                                     |
 | POST   | /api/products                            | farmer | Create listing                                                     |
 | GET    | /api/products/mine/list                  | farmer | My listings                                                        |
@@ -104,6 +105,23 @@ During `SIGTERM`/`SIGINT`, the backend stops accepting new requests, sends a `sh
 | GET    | /api/wallet/transactions                 | auth   | TX history                                                         |
 | POST   | /api/wallet/fund                         | auth   | Fund via Friendbot (testnet)                                       |
 | GET    | /api/contracts/:contractId/state?prefix= | auth   | View Soroban contract storage entries (JSON: key, val, durability) |
+
+### Product search
+
+`GET /api/products/search?q=` (and `GET /api/products?q=`) runs a full-text search over product name, description, category and farm name, ordered by relevance.
+
+- `q` accepts words, `"phrases"`, `OR` and `-exclusions`. It matches whole words and their stems, not substrings.
+- `lang` (`en`, `sw`, `ar`; default `en`) sets the language of the query. Arabic script is detected automatically.
+- Each result has a `highlight` field: an HTML-escaped snippet with matches wrapped in `<mark>`.
+
+PostgreSQL uses a `tsvector` column with a GIN index and stems English and Arabic. SQLite uses an FTS5 table and stems English only. Neither has a Swahili stemmer, so Swahili words match as written.
+
+To benchmark PostgreSQL with 50,000 products (in a temporary schema that is dropped afterwards):
+
+```bash
+cd backend
+DATABASE_URL=postgresql://... npm run bench:search
+```
 
 ## Database Migrations
 

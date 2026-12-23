@@ -186,6 +186,8 @@ jobs:
 
           (async () => {
             const tables = ['users', 'orders', 'products', 'reviews', 'coupons'];
+            // SQLite keeps its search index in the products_fts virtual table
+            const postgresOnly = new Set(['products.search_vector', 'products.farm_name']);
             const sqlite = new Database('market.db', { readonly: true });
             const postgres = new Client({ connectionString: process.env.DATABASE_URL });
             await postgres.connect();
@@ -197,7 +199,8 @@ jobs:
                   'SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1',
                   [table]
                 );
-                const postgresColumns = result.rows.map(({ column_name }) => column_name).sort();
+                const postgresColumns = result.rows.map(({ column_name }) => column_name)
+                  .filter((name) => !postgresOnly.has(`${table}.${name}`)).sort();
                 if (sqliteColumns.length === 0 || postgresColumns.length === 0) {
                   throw new Error(`Missing curated table ${table}: SQLite=${sqliteColumns.length > 0}, PostgreSQL=${postgresColumns.length > 0}`);
                 }

@@ -19,6 +19,9 @@ const {
   publicVisibilityConditions,
 } = require('../services/productService');
 const logger = require('../logger');
+const { stockClients, broadcastStockUpdate } = require('../utils/stockUpdates');
+const sse = require('../utils/sse');
+const listProducts = require('./listProducts');
 const { broadcastStockUpdate } = require('../utils/stockUpdates');
 const { stockStream } = require('./sseStreams');
 

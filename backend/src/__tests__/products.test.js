@@ -358,7 +358,7 @@ describe('GET /api/products — cache role isolation (#388)', () => {
 // #803 — Full-text search
 // ---------------------------------------------------------------------------
 describe('GET /api/products?q= — full-text search (#803)', () => {
-  it('passes ?q= term to DB query on SQLite (LIKE fallback)', async () => {
+  it('passes ?q= term to the FTS5 index on SQLite', async () => {
     mockDb.isPostgres = false;
     mockDb.query
       .mockResolvedValueOnce({ rows: [{ count: '1' }], rowCount: 1 })
@@ -367,7 +367,7 @@ describe('GET /api/products?q= — full-text search (#803)', () => {
     const res = await request(app).get('/api/products?q=organic+tomato');
     expect(res.status).toBe(200);
     const allCalls = mockDb.query.mock.calls.map(([sql]) => sql);
-    expect(allCalls.some((sql) => sql.includes('LIKE'))).toBe(true);
+    expect(allCalls.every((sql) => sql.includes('products_fts MATCH'))).toBe(true);
     mockDb.isPostgres = undefined;
   });
 
@@ -380,7 +380,7 @@ describe('GET /api/products?q= — full-text search (#803)', () => {
     const res = await request(app).get('/api/products?q=tomato');
     expect(res.status).toBe(200);
     const allCalls = mockDb.query.mock.calls.map(([sql]) => sql);
-    expect(allCalls.some((sql) => sql.includes('plainto_tsquery'))).toBe(true);
+    expect(allCalls.some((sql) => sql.includes('websearch_to_tsquery'))).toBe(true);
     mockDb.isPostgres = undefined;
   });
 
