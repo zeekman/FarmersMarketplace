@@ -1,0 +1,7 @@
+{
+  "twoFactor": {
+    "disabled": "2FA disabled",
+    "disableFailed": "Failed to disable 2FA",
+    "currentlyDisabled": "⚠️ 2FA is currently disabled. Enable it to protect your account."
+  }
+}

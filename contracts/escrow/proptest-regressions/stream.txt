@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ec86e2ea8c1262b519c9d1e90a4c9bda86196c7f5ab64e30057a913157909617 # shrinks to rate = 1, deposit = 1, duration = 1, ops = [TopUp(1)]
+cc 14a34364cc348eaebe8276490945283c548e2642f51f9ef78478d9562d2ec86a # shrinks to rate = 1, deposit = 811, duration = 1, ops = [IncreaseRate(1, 0)]

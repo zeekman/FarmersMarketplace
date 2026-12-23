@@ -27,9 +27,16 @@ const localeLoaders = {
 // Use safeStorage for language preference (defaults to 'en' if not set or storage fails)
 const initialLng = safeStorage.get('lang') || 'en';
 
+/** Applies the locale's direction and language to the document root. */
+function applyDocumentDirection(lng) {
+  if (typeof document === 'undefined') return;
+  document.documentElement.setAttribute('dir', getLocaleDirection(lng));
+  document.documentElement.setAttribute('lang', lng);
+}
+
 i18n.use(initReactI18next).init({
   resources: { en: { translation: en } },
-  lng: 'en',
+  lng: initialLng,
   fallbackLng: 'en',
   // Keep the English fallback synchronous so the first render never shows keys.
   initImmediate: false,
@@ -54,14 +61,11 @@ export async function changeAppLanguage(lng) {
 i18n.on('languageChanged', (lng) => {
   safeStorage.set('lang', lng);
   // Apply dir attribute to document root whenever the language changes
-  const dir = getLocaleDirection(lng);
-  document.documentElement.setAttribute('dir', dir);
-  document.documentElement.setAttribute('lang', lng);
+  applyDocumentDirection(lng);
 });
 
 // Apply direction on initial load
-document.documentElement.setAttribute('dir', getLocaleDirection(initialLng));
-document.documentElement.setAttribute('lang', initialLng);
+applyDocumentDirection(initialLng);
 if (initialLng !== 'en') void changeAppLanguage(initialLng);
 
 export default i18n;

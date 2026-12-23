@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { buildCompareSearch, parseCompareIds } from '../utils/compare';
 import { MAX_RECENTLY_COMPARED } from '../components/RecentlyCompared';
 import { api } from '../api/client';
 import { safeStorage } from '../utils/safeStorage';
@@ -19,7 +20,9 @@ export function CompareProvider({ children }) {
   const [products, setProducts] = useState([]);
   const [history, setHistory] = useState([]);
   const location = useLocation();
+  const navigate = useNavigate();
   const selectionHydrated = useRef(false);
+  const urlHydrated = useRef(false);
 
   // Load history from localStorage on mount
   useEffect(() => {
@@ -49,11 +52,46 @@ export function CompareProvider({ children }) {
     return () => { cancelled = true; };
   }, []);
 
+  // Restore a shared comparison from the URL (/compare?ids=1,5,9)
+  useEffect(() => {
+    if (!location.pathname.startsWith('/compare')) return;
+    const ids = parseCompareIds(location.search);
+    if (ids.length === 0) {
+      urlHydrated.current = true;
+      return;
+    }
+    let cancelled = false;
+    Promise.all(
+      ids.map((id) =>
+        api.getProduct(id)
+          .then((res) => res?.data ?? { id, name: `Product ${id}`, unavailable: true })
+          .catch(() => ({ id, name: 'No longer available', unavailable: true }))
+      )
+    ).then((restored) => {
+      if (cancelled) return;
+      urlHydrated.current = true;
+      selectionHydrated.current = true;
+      setProducts(restored);
+    });
+    return () => { cancelled = true; };
+    // Only re-run when the shared ids change, not on every render
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.pathname, location.search]);
+
   // Persist only once rehydration has run, so mount never overwrites the stored selection
   useEffect(() => {
     if (!selectionHydrated.current) return;
     safeStorage.setJSON(SELECTION_KEY, products.map((p) => p.id));
   }, [products]);
+
+  // Keep the compared ids in the URL so the comparison can be shared
+  useEffect(() => {
+    if (!urlHydrated.current) return;
+    if (!location.pathname.startsWith('/compare')) return;
+    const search = buildCompareSearch(products.map((p) => p.id));
+    if (search === location.search) return;
+    navigate({ pathname: location.pathname, search }, { replace: true });
+  }, [products, location.pathname, location.search, navigate]);
 
   useEffect(() => {
     const allowed =

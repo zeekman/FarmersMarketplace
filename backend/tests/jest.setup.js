@@ -17,6 +17,13 @@ process.env.WEB_PUSH_VAPID_PUBLIC_KEY = process.env.WEB_PUSH_VAPID_PUBLIC_KEY ||
 process.env.WEB_PUSH_VAPID_PRIVATE_KEY = process.env.WEB_PUSH_VAPID_PRIVATE_KEY || 'test-vapid-private-key';
 process.env.ENCRYPTION_SECRET = process.env.ENCRYPTION_SECRET || 'test-encryption-secret-32-bytes-';
 process.env.RATE_LIMIT_ORDER_USER_MAX = process.env.RATE_LIMIT_ORDER_USER_MAX || '10000';
+process.env.RATE_LIMIT_MESSAGE_USER_MAX = process.env.RATE_LIMIT_MESSAGE_USER_MAX || '10000';
+process.env.RATE_LIMIT_MESSAGE_USER_DAILY_MAX = process.env.RATE_LIMIT_MESSAGE_USER_DAILY_MAX || '10000';
+process.env.RATE_LIMIT_REVIEW_USER_MAX = process.env.RATE_LIMIT_REVIEW_USER_MAX || '10000';
+process.env.RATE_LIMIT_DISPUTE_USER_MAX = process.env.RATE_LIMIT_DISPUTE_USER_MAX || '10000';
+process.env.RATE_LIMIT_ALERT_USER_MAX = process.env.RATE_LIMIT_ALERT_USER_MAX || '10000';
+process.env.RATE_LIMIT_BULK_UPLOAD_USER_MAX = process.env.RATE_LIMIT_BULK_UPLOAD_USER_MAX || '10000';
+process.env.RATE_LIMIT_BULK_PREVIEW_USER_MAX = process.env.RATE_LIMIT_BULK_PREVIEW_USER_MAX || '10000';
 
 // --- DB mock ---
 jest.mock('../src/db/schema', () => ({
@@ -55,6 +62,7 @@ jest.mock('../src/utils/stellar', () => ({
   fundTestnetAccount: jest.fn().mockResolvedValue({}),
   sendPayment:        jest.fn().mockResolvedValue('TXHASH123'),
   getPlatformFeeInfo: jest.fn((amount) => ({ feePercent: 0, feeAmount: 0, farmerAmount: amount, platformWallet: null })),
+  pathPayment:        jest.fn().mockResolvedValue('PATH_TX_HASH'),
   getPathPaymentSendMax: jest.fn((sourceAmount, slippagePercent = 0.5) => Number(sourceAmount) * (1 + slippagePercent / 100)),
   getPathPaymentEstimate: jest.fn().mockResolvedValue({ sourceAmount: 2, path: [] }),
   generatePaymentLink: jest.fn(() => 'web+stellar:pay?destination=TEST'),
@@ -121,6 +129,7 @@ jest.mock('../src/utils/idempotency', () => ({
   claimIdempotencyKey: jest.fn().mockResolvedValue({ status: 'claimed' }),
   releaseIdempotencyKey: jest.fn().mockResolvedValue(undefined),
   cacheResponse: jest.fn(),
+  hashRequestBody: jest.fn(() => 'mock-request-hash'),
 }));
 jest.mock('../src/services/AutomaticOrderProcessor', () =>
   jest.fn().mockImplementation(() => ({
@@ -134,6 +143,8 @@ jest.mock('../src/cache', () => ({
   set: jest.fn().mockResolvedValue(undefined),
   del: jest.fn().mockResolvedValue(undefined),
   delByPattern: jest.fn().mockResolvedValue(undefined),
+  isReady: jest.fn(() => false),
+  client: null,
 }));
 
 // --- requestLogger mock (uuid is ESM in v13, avoid parse error) ---
@@ -250,7 +261,13 @@ beforeEach(() => {
 
   const idempotency = jest.requireMock('../src/utils/idempotency');
   idempotency.getCachedResponse.mockResolvedValue(null);
+  idempotency.claimIdempotencyKey?.mockResolvedValue({ status: 'claimed' });
+  idempotency.releaseIdempotencyKey?.mockResolvedValue(undefined);
   idempotency.cacheResponse.mockResolvedValue(undefined);
+  idempotency.hashRequestBody?.mockReturnValue('mock-request-hash');
+
+  const cache = jest.requireMock('../src/cache');
+  cache.isReady?.mockReturnValue(false);
 
   const stellar = jest.requireMock('../src/utils/stellar');
   stellar.createWallet.mockReturnValue({ publicKey: 'GPUBKEY', secretKey: 'SSECRET' });

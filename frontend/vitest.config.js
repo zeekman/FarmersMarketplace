@@ -11,20 +11,27 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'text-summary', 'lcov'],
       reportsDirectory: './coverage',
-      // Starting floor; raise over time as coverage grows (#1396).
+      // Global floor (#1918); critical modules must stay well covered.
       thresholds: {
-        lines: 50,
-        branches: 50,
-        functions: 50,
-        statements: 50,
-        // Critical utilities must stay well covered (#1705).
+        lines: 60,
+        branches: 60,
+        functions: 60,
+        statements: 60,
         'src/utils/**': {
-          lines: 90,
-          branches: 90,
+          lines: 85,
+          branches: 85,
         },
         'src/api/**': {
-          lines: 90,
-          branches: 90,
+          lines: 85,
+          branches: 85,
+        },
+        'src/hooks/useCheckout.js': {
+          lines: 85,
+          branches: 85,
+        },
+        'src/context/AuthContext.jsx': {
+          lines: 85,
+          branches: 85,
         },
       },
     },

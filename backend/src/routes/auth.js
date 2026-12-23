@@ -23,6 +23,8 @@ const { csrfTokenHandler, generateCsrfToken } = require('../middleware/csrf');
 const { encrypt } = require('../utils/crypto');
 const { issueVerificationToken } = require('../services/emailVerificationService');
 const { sendVerificationEmail, sendAllSessionsRevokedEmail } = require('../services/emailService');
+const { sendVerificationEmail, sendTwoFactorDisabledEmail } = require('../services/emailService');
+const { verifySecondFactor } = require('../utils/twoFactor');
 const { writeAuditLog } = require('../utils/auditLog');
 
 const loginRateLimit = createPerIpRateLimiter(
@@ -988,19 +990,75 @@ router.get('/2fa/status', auth, async (req, res) => {
 
 /**
  * POST /api/auth/2fa/disable
- * Disable 2FA for the current user
+ * Disable 2FA for the current user.
+ * Body: { code, password } — code is a current TOTP or an unused recovery code.
+ * An access token alone must never be enough to remove the second factor.
  */
 router.post('/2fa/disable', auth, async (req, res) => {
+  const { code: rawCode, password } = req.body || {};
+  const code = String(rawCode || '').trim();
+  if (!code) return err(res, 401, 'A two-factor code is required', 'invalid_2fa_code');
+  if (typeof password !== 'string' || !password) {
+    return err(res, 401, 'Password is required', 'invalid_credentials');
+  }
+
   try {
+    const { rows: users } = await db.query('SELECT id, email, password FROM users WHERE id = $1', [
+      req.user.id,
+    ]);
+    const user = users[0];
+    // Password first: a recovery code must not be used up by a failed attempt.
+    if (!user || !(await bcrypt.compare(password, user.password))) {
+      return err(res, 401, 'Invalid credentials', 'invalid_credentials');
+    }
+
+    const { rows: settingsRows } = await db.query(
+      'SELECT totp_secret, backup_codes, enabled FROM user_2fa_settings WHERE user_id = $1',
+      [user.id]
+    );
+    const settings = settingsRows[0];
+    if (!settings || !(settings.enabled === 1 || settings.enabled === true)) {
+      return err(res, 400, '2FA is not enabled', '2fa_not_enabled');
+    }
+    if (!(await verifySecondFactor(user.id, settings, code))) {
+      return err(res, 401, 'Invalid or already-used 2FA code', 'invalid_2fa_code');
+    }
+
+    // Revoke other sessions before disabling, so a failure here leaves 2FA on.
+    const currentRefresh = req.cookies?.refreshToken;
+    if (currentRefresh) {
+      await db.query('DELETE FROM refresh_tokens WHERE user_id = $1 AND token_hash != $2', [
+        user.id,
+        hashToken(currentRefresh),
+      ]);
+    } else {
+      await db.query('DELETE FROM refresh_tokens WHERE user_id = $1', [user.id]);
+    }
+
     const nowExpression = currentTimestamp(db.isPostgres);
     await db.query(
       `UPDATE user_2fa_settings SET enabled = 0, updated_at = ${nowExpression} WHERE user_id = $1`,
-      [req.user.id]
+      [user.id]
+    );
+
+    await writeAuditLog({
+      adminId: user.id,
+      action: '2fa_disabled',
+      targetType: 'user',
+      targetId: user.id,
+      before: { enabled: true },
+      after: { enabled: false },
+      req,
+    });
+
+    // Not awaited: SMTP retries must not hold up the response.
+    sendTwoFactorDisabledEmail(user.email).catch((e) =>
+      logger.error('2fa_disabled_email_error', { error: e.message, userId: user.id })
     );
 
     res.json({ success: true, message: '2FA disabled successfully' });
   } catch (e) {
-    logger.error('2fa_disable_error', { error: e.message });
+    logger.error('2fa_disable_error', { error: e.message, userId: req.user.id });
     res.status(500).json({ error: 'Failed to disable 2FA' });
   }
 });

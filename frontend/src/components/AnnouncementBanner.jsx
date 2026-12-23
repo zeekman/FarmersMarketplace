@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { safeSessionStorage } from '../utils/safeStorage';
+import SafeHtml from './SafeHtml';
 
 const COLORS = {
   info:    { bg: '#dbeafe', border: '#93c5fd', color: '#1e40af' },
@@ -20,20 +21,18 @@ function dismiss(id) {
   if (!list.includes(id)) safeSessionStorage.setJSON(STORAGE_KEY, [...list, id]);
 }
 
-// Minimal markdown: bold (**text**), italic (*text*), links ([text](url))
+// Minimal markdown: bold (**text**), italic (*text*), links ([text](url)).
+// Output is HTML that SafeHtml sanitizes before rendering.
 function renderMarkdown(text) {
-  const parts = [];
-  const re = /\*\*(.+?)\*\*|\*(.+?)\*|\[(.+?)\]\((.+?)\)/g;
-  let last = 0, m;
-  while ((m = re.exec(text)) !== null) {
-    if (m.index > last) parts.push(text.slice(last, m.index));
-    if (m[1]) parts.push(<strong key={m.index}>{m[1]}</strong>);
-    else if (m[2]) parts.push(<em key={m.index}>{m[2]}</em>);
-    else parts.push(<a key={m.index} href={m[4]} target="_blank" rel="noopener noreferrer">{m[3]}</a>);
-    last = re.lastIndex;
-  }
-  if (last < text.length) parts.push(text.slice(last));
-  return parts;
+  const escaped = String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+  return escaped
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    .replace(/\[(.+?)\]\((.+?)\)/g, '<a href="$2">$1</a>');
 }
 
 export default function AnnouncementBanner() {

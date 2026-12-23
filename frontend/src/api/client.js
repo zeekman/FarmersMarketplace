@@ -291,7 +291,8 @@ export const api = {
   deleteProduct: (id) => request(`/products/${id}`, { method: 'DELETE' }),
   updateProduct: (id, body) => request(`/products/${id}`, { method: 'PATCH', body }),
   getProductReviews: (id) => request(`/products/${id}/reviews`),
-  searchProducts: (q) => request(`/products/search?q=${encodeURIComponent(q)}`),
+  searchProducts: (q, lang) =>
+    request(`/products/search?q=${encodeURIComponent(q)}${lang ? `&lang=${encodeURIComponent(lang)}` : ''}`),
   getBundles: () => request('/bundles'),
   createBundle: (body) => request('/bundles', { method: 'POST', body }),
   deleteBundle: (id) => request(`/bundles/${id}`, { method: 'DELETE' }),
@@ -469,6 +470,8 @@ export const api = {
   getUnreadNotificationCount: () => request('/notifications/unread-count'),
   markNotificationRead: (id) => request(`/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }),
   markAllNotificationsRead: () => request('/notifications/read-all', { method: 'POST' }),
+  getNotificationPreferences: () => request('/notifications/preferences'),
+  updateNotificationPreferences: (body) => request('/notifications/preferences', { method: 'PUT', body }),
   getUnreadMessageCount: (options) => request('/messages/unread-count', options),
 
   getFarmer: (id) => request(`/farmers/${id}`),
@@ -689,5 +692,6 @@ export const api = {
   // Second factor at login: exchanges the mfa_token from POST /auth/login for a session.
   verifyLogin2FA: (body) => request('/auth/2fa/verify-login', { method: 'POST', body }),
   get2FAStatus: () => request('/auth/2fa/status'),
-  disable2FA: () => request('/auth/2fa/disable', { method: 'POST' }),
+  // body: { code, password } — code is a TOTP or an unused recovery code.
+  disable2FA: (body) => request('/auth/2fa/disable', { method: 'POST', body }),
 };

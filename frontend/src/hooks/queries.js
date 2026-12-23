@@ -5,6 +5,51 @@ import { queryKeys } from '../lib/queryClient';
 // Every query passes { silent: true } where the client supports it so cached
 // background refetches don't flash the global LoadingContext overlay.
 
+// Central query-key builders for the migrated pages. Keys are plain arrays so
+// they can be used directly with queryClient.setQueryData / invalidateQueries.
+export const productKeys = {
+  all: ['products'],
+  list: (filters) => ['products', filters],
+  detail: (id) => ['product', id],
+};
+
+export const orderKeys = {
+  all: ['orders'],
+  detail: (id) => ['order', id],
+};
+
+export const walletKeys = {
+  all: ['wallet'],
+  balance: ['wallet', 'balance'],
+  transactions: (filters) => ['wallet', 'transactions', filters],
+};
+
+export const notificationKeys = {
+  all: ['notifications'],
+  list: (filters) => ['notificationList', filters],
+  count: ['notificationCount'],
+};
+
+export const messageKeys = {
+  all: ['messages'],
+  list: (filters) => ['messages', filters],
+  unreadCount: ['unreadCount'],
+};
+
+export const farmerKeys = {
+  all: ['farmers'],
+  profile: (id) => ['farmer', id],
+};
+
+export const settingsKeys = {
+  all: ['settings'],
+};
+
+export const adminKeys = {
+  all: ['admin'],
+  dashboard: ['admin', 'dashboard'],
+};
+
 export const useWalletBalance = (options) =>
   useQuery({ queryKey: queryKeys.wallet, queryFn: () => api.getWallet({ silent: true }), ...options });
 
@@ -23,14 +68,18 @@ export const useFavoritesQuery = (options) =>
 export const useUnreadCount = (options) =>
   useQuery({ queryKey: queryKeys.unreadCount, queryFn: () => api.getUnreadMessageCount({ silent: true }), refetchInterval: 60_000, ...options });
 
-/** Placing an order changes the buyer's balance and order list. */
+/** Placing an order changes the buyer's balance, order list and product stock. */
 export function usePlaceOrder() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ body, idempotencyKey }) => api.placeOrder(body, idempotencyKey),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       qc.invalidateQueries({ queryKey: queryKeys.wallet });
       qc.invalidateQueries({ queryKey: queryKeys.orders });
+      const productId = variables?.body?.product_id ?? variables?.body?.productId;
+      if (productId != null) {
+        qc.invalidateQueries({ queryKey: productKeys.detail(productId) });
+      }
     },
   });
 }
@@ -89,4 +138,58 @@ export function useMarkNotificationsRead() {
 export function useInvalidateUnreadCount() {
   const qc = useQueryClient();
   return () => qc.invalidateQueries({ queryKey: queryKeys.unreadCount });
+}
+
+/**
+ * Apply an SSE order event directly to the cached order list/detail instead of
+ * keeping a parallel local-state copy. Falls back to invalidation when the
+ * cache has no matching entry yet.
+ */
+export function useApplyOrderEvent() {
+  const qc = useQueryClient();
+  return (event) => {
+    const order = event?.order ?? event?.data ?? event;
+    if (!order || order.id == null) {
+      qc.invalidateQueries({ queryKey: orderKeys.all });
+      return;
+    }
+    qc.setQueryData(orderKeys.detail(order.id), (old) => (old ? { ...old, ...order } : order));
+    qc.setQueriesData({ queryKey: orderKeys.all }, (old) => {
+      if (!old) return old;
+      const apply = (list) => list.map((o) => (o.id === order.id ? { ...o, ...order } : o));
+      if (Array.isArray(old)) return apply(old);
+      if (Array.isArray(old.pages)) {
+        return { ...old, pages: old.pages.map((p) => (Array.isArray(p) ? apply(p) : { ...p, data: apply(p?.data || []) })) };
+      }
+      if (Array.isArray(old.data)) return { ...old, data: apply(old.data) };
+      return old;
+    });
+  };
+}
+
+/**
+ * Apply an SSE stock event to the cached product detail/list so stock badges
+ * stay in sync without local state.
+ */
+export function useApplyStockEvent() {
+  const qc = useQueryClient();
+  return (event) => {
+    const productId = event?.productId ?? event?.product_id ?? event?.id;
+    const stock = event?.stock ?? event?.quantity ?? event?.available;
+    if (productId == null || stock == null) {
+      qc.invalidateQueries({ queryKey: productKeys.all });
+      return;
+    }
+    qc.setQueryData(productKeys.detail(productId), (old) => (old ? { ...old, stock, quantity: stock } : old));
+    qc.setQueriesData({ queryKey: productKeys.all }, (old) => {
+      if (!old) return old;
+      const apply = (list) => list.map((p) => (p.id === productId ? { ...p, stock, quantity: stock } : p));
+      if (Array.isArray(old)) return apply(old);
+      if (Array.isArray(old.pages)) {
+        return { ...old, pages: old.pages.map((p) => (Array.isArray(p) ? apply(p) : { ...p, data: apply(p?.data || []) })) };
+      }
+      if (Array.isArray(old.data)) return { ...old, data: apply(old.data) };
+      return old;
+    });
+  };
 }

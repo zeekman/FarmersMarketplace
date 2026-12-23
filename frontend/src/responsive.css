@@ -4,6 +4,34 @@
 .nav-links { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
 .hamburger { display: none; background: none; border: none; cursor: pointer; padding: 8px; color: #fff; font-size: 22px; min-width: 44px; min-height: 44px; }
 
+/* Bottom tab bar (mobile only) */
+.bottom-tab-bar { display: none; }
+
+/* Sticky mobile checkout bar + sheet */
+.checkout-bar { display: none; }
+.checkout-sheet { display: none; }
+
+/* Global touch-target floor: every interactive control is at least 44x44 CSS px */
+a, button, input, select, textarea, [role="button"], [tabindex]:not([tabindex="-1"]) {
+  min-height: 44px;
+  min-width: 44px;
+}
+a { display: inline-flex; align-items: center; }
+
+/* Never allow horizontal scrolling at narrow viewports */
+html, body { max-width: 100%; overflow-x: hidden; }
+img, video, svg, table, pre { max-width: 100%; }
+* { min-width: 0; }
+
+/* Respect reduced-motion for drawer and sheet animations */
+@media (prefers-reduced-motion: reduce) {
+  .nav-links, .bottom-tab-bar, .checkout-bar, .checkout-sheet,
+  .nav-links *, .checkout-sheet * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
 /* Page containers */
 .page-container { max-width: 1100px; margin: 0 auto; padding: 16px; }
 .page-container-sm { max-width: 800px; margin: 0 auto; padding: 16px; }
@@ -28,14 +56,14 @@
 /* Wallet send row */
 .send-row { display: flex; gap: 12px; }
 
-@media (max-width: 600px) {
+@media (max-width: 767px) {
   /* Navbar */
   .nav-links {
     display: none;
     flex-direction: column;
     align-items: stretch;
     position: fixed;
-    left: 0;
+    inset-inline-start: 0;
     top: 56px;
     width: 100%;
     max-height: calc(100vh - 56px);
@@ -45,9 +73,73 @@
     gap: 8px;
     z-index: 999;
     box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+    transition: transform 0.2s ease, opacity 0.2s ease;
   }
   .nav-links.open { display: flex; }
   .hamburger { display: flex; align-items: center; justify-content: center; }
+
+  /* Bottom tab bar for the most-used destinations */
+  .bottom-tab-bar {
+    display: flex;
+    position: fixed;
+    inset-inline: 0;
+    bottom: 0;
+    z-index: 998;
+    background: #2d6a4f;
+    border-top: 1px solid rgba(255,255,255,0.15);
+    padding-bottom: env(safe-area-inset-bottom, 0);
+  }
+  .bottom-tab-bar a {
+    flex: 1 1 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-height: 56px;
+    min-width: 44px;
+    color: #d8f3dc;
+    text-decoration: none;
+    font-size: 11px;
+  }
+  .bottom-tab-bar a.active { color: #fff; font-weight: 700; }
+  body { padding-bottom: 56px; }
+
+  /* Sticky mobile checkout bar + expanding sheet */
+  .checkout-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    position: fixed;
+    inset-inline: 0;
+    bottom: 56px;
+    z-index: 997;
+    background: var(--color-bg-primary, #fff);
+    border-top: 1px solid var(--color-border, #ddd);
+    padding: 8px 12px;
+    padding-bottom: calc(8px + env(safe-area-inset-bottom, 0));
+  }
+  .checkout-bar .checkout-price { font-weight: 700; font-size: 16px; }
+  .checkout-bar button { min-height: 44px; min-width: 44px; }
+  .checkout-sheet {
+    display: block;
+    position: fixed;
+    inset-inline: 0;
+    bottom: 0;
+    z-index: 999;
+    background: var(--color-bg-primary, #fff);
+    border-top-left-radius: 16px;
+    border-top-right-radius: 16px;
+    padding: 16px;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0));
+    box-shadow: 0 -4px 16px rgba(0,0,0,0.2);
+    transform: translateY(100%);
+    transition: transform 0.25s ease;
+    max-height: 80vh;
+    overflow-y: auto;
+  }
+  .checkout-sheet.open { transform: translateY(0); }
   .hamburger:focus { outline: 2px solid #95d5b2; outline-offset: 2px; }
   .nav-links a:focus, .nav-links select:focus, .nav-links button:focus { outline: 2px solid #95d5b2; outline-offset: -2px; }
 

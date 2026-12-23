@@ -39,6 +39,8 @@ export const clearDraft = () => tx(DRAFTS, 'readwrite', (s) => s.delete(CURRENT_
 
 export const queueProduct = (body) => tx(OUTBOX, 'readwrite', (s) => s.add({ body, queuedAt: Date.now() }));
 export const queueMessage = (tempId, body) => tx(OUTBOX, 'readwrite', (s) => s.add({ kind: 'message', tempId, body, queuedAt: Date.now() }));
+// Offline favorites (#1902): queued in IndexedDB and replayed on reconnect.
+export const queueFavorite = (productId, action) => tx(OUTBOX, 'readwrite', (s) => s.add({ kind: 'favorite', productId, action, queuedAt: Date.now() }));
 const listOutbox = () => tx(OUTBOX, 'readonly', (s) => s.getAll()).catch(() => []);
 const removeOutbox = (id) => tx(OUTBOX, 'readwrite', (s) => s.delete(id));
 
@@ -89,11 +91,37 @@ export async function flushMessageOutbox() {
   }
 }
 
+let flushingFavorites = false;
+/** Replays queued favorite toggles; announces each result as a `favorites:synced` window event. */
+export async function flushFavoriteOutbox() {
+  if (flushingFavorites || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+  flushingFavorites = true;
+  try {
+    const items = (await listOutbox()).filter((item) => item.kind === 'favorite');
+    for (const item of items) {
+      try {
+        if (item.action === 'remove') await api.removeFavorite(item.productId);
+        else await api.addFavorite(item.productId);
+        await removeOutbox(item.id);
+        window.dispatchEvent(new CustomEvent('favorites:synced', { detail: { productId: item.productId, action: item.action } }));
+      } catch (e) {
+        // Rate-limited or offline again: keep the rest queued and try on the next flush.
+        if (e.status === 429 || !e.status) break;
+        await removeOutbox(item.id);
+        window.dispatchEvent(new CustomEvent('favorites:synced', { detail: { productId: item.productId, action: item.action, error: e.message } }));
+      }
+    }
+  } finally {
+    flushingFavorites = false;
+  }
+}
+
 export function startOutboxSync() {
   if (typeof window === 'undefined') return undefined;
-  const onOnline = () => { flushOutbox(); flushMessageOutbox(); };
+  const onOnline = () => { flushOutbox(); flushMessageOutbox(); flushFavoriteOutbox(); };
   window.addEventListener('online', onOnline);
   flushOutbox();
   flushMessageOutbox();
+  flushFavoriteOutbox();
   return () => window.removeEventListener('online', onOnline);
 }

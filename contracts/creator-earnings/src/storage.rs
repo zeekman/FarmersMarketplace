@@ -1,10 +1,8 @@
 use soroban_sdk::{contracttype, Address, Env};
 
 use crate::errors::Error;
-use fm_math::compute_fee as fm_compute_fee;
-
-/// Maximum platform fee that may ever be configured, in basis points (20%).
-pub const MAX_FEE_BPS: u32 = 2_000;
+use crate::types::DataKey;
+use fm_math::{compute_fee as fm_compute_fee, MAX_FEE_BPS, TTL_MAX, TTL_MIN};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,6 +29,7 @@ pub fn set_fee_bps(env: &Env, fee_bps: u32) -> Result<(), Error> {
 
     let old_fee = get_fee_bps(env);
     env.storage().instance().set(&FEE_KEY, &fee_bps);
+    bump_instance(env);
 
     env.events().publish(
         (
@@ -49,12 +48,31 @@ pub fn split_with_stored_fee(env: &Env, amount: i128) -> (i128, i128) {
     (fee, amount - fee)
 }
 
-/// Ensure the caller-supplied fee (if any) does not exceed the configured cap.
+/// Ensure the caller-supplied fee (if any) does not exceed the shared cap.
 pub fn validate_fee_bps(fee_bps: u32) -> Result<(), Error> {
     if fee_bps > MAX_FEE_BPS {
-        return Err(Error::InvalidFee);
+        return Err(Error::InvalidFeeBps);
     }
     Ok(())
+}
+
+/// Extend the TTL of instance storage.
+pub fn bump_instance(env: &Env) {
+    env.storage().instance().extend_ttl(TTL_MIN, TTL_MAX);
+}
+
+/// Extend the TTL of a creator's balance entry.
+pub fn bump_balance(env: &Env, creator: &Address) {
+    env.storage()
+        .persistent()
+        .extend_ttl(&DataKey::Balance(creator.clone()), TTL_MIN, TTL_MAX);
+}
+
+/// Extend the TTL of a creator's lifetime-earned entry.
+pub fn bump_lifetime(env: &Env, creator: &Address) {
+    env.storage()
+        .persistent()
+        .extend_ttl(&DataKey::LifetimeEarned(creator.clone()), TTL_MIN, TTL_MAX);
 }
 
 /// Convenience helper used by admin entrypoints to authorise fee changes.

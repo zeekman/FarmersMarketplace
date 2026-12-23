@@ -31,49 +31,6 @@ function consumeStreamTicket(ticket) {
   return entry.expiresAt > Date.now() ? entry.userId : null;
 }
 
-// Per-user cap on concurrent SSE connections. When exceeded, the oldest
-// connection is closed so a single account cannot exhaust server resources
-// by opening many tabs.
-const MAX_SSE_CONNECTIONS_PER_USER = 5;
-
-// userId -> array of { res, close } entries, oldest first.
-const sseConnections = new Map();
-
-function registerSseConnection(userId, res) {
-  const key = String(userId);
-  let conns = sseConnections.get(key);
-  if (!conns) {
-    conns = [];
-    sseConnections.set(key, conns);
-  }
-
-  const entry = { res };
-  conns.push(entry);
-
-  // Enforce the cap by closing the oldest connections first.
-  while (conns.length > MAX_SSE_CONNECTIONS_PER_USER) {
-    const oldest = conns.shift();
-    try {
-      oldest.res.end();
-    } catch (err) {
-      // Connection may already be gone; ignore.
-    }
-  }
-
-  const cleanup = () => {
-    const list = sseConnections.get(key);
-    if (!list) return;
-    const idx = list.indexOf(entry);
-    if (idx !== -1) list.splice(idx, 1);
-    if (list.length === 0) sseConnections.delete(key);
-  };
-
-  res.on('close', cleanup);
-  res.on('finish', cleanup);
-
-  return cleanup;
-}
-
 /**
  * Shared authentication middleware for every SSE endpoint.
  *
@@ -122,5 +79,3 @@ async function sseAuth(req, res, next) {
 module.exports = sseAuth;
 module.exports.sseAuth = sseAuth;
 module.exports.issueStreamTicket = issueStreamTicket;
-module.exports.registerSseConnection = registerSseConnection;
-module.exports.MAX_SSE_CONNECTIONS_PER_USER = MAX_SSE_CONNECTIONS_PER_USER;
