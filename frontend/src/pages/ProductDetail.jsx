@@ -557,6 +557,34 @@ export default function ProductDetail() {
   const shareTitle = shareMeta?.title || `${product.name} on Farmers Marketplace`;
   const shareDescription = shareMeta?.description || product.description || 'Fresh produce from local farmers';
   const shareImage = shareMeta?.image || product.image_url || '';
+  const canonicalUrl = `${window.location.origin}/product/${id}`;
+  const priceAmount = Number(product.price ?? 0).toFixed(2);
+  const inStock = Number(currentStock ?? 0) > 0;
+  const productJsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'Product',
+    name: product.name,
+    description: shareDescription,
+    image: shareImage ? [shareImage] : undefined,
+    sku: String(product.id),
+    brand: product.farmer_name ? { '@type': 'Brand', name: product.farmer_name } : undefined,
+    offers: {
+      '@type': 'Offer',
+      url: canonicalUrl,
+      price: priceAmount,
+      priceCurrency: 'XLM',
+      availability: inStock ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock',
+    },
+    ...(product.review_count > 0
+      ? {
+          aggregateRating: {
+            '@type': 'AggregateRating',
+            ratingValue: Number(product.avg_rating || 0),
+            reviewCount: Number(product.review_count),
+          },
+        }
+      : {}),
+  };
 
   // Get the best matching tier price for the current quantity
   const getTierPrice = (quantity) => {
@@ -929,7 +957,11 @@ export default function ProductDetail() {
         <meta property="og:description" content={shareDescription} />
         <meta property="og:url" content={shareUrl} />
         <meta property="og:type" content="product" />
+        <link rel="canonical" href={canonicalUrl} />
         {shareImage ? <meta property="og:image" content={shareImage} /> : null}
+        <meta property="og:price:amount" content={priceAmount} />
+        <meta property="og:price:currency" content="XLM" />
+        <script type="application/ld+json">{JSON.stringify(productJsonLd)}</script>
         <meta name="twitter:card" content="summary_large_image" />
         <meta name="twitter:title" content={shareTitle} />
         <meta name="twitter:description" content={shareDescription} />
