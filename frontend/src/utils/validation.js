@@ -20,17 +20,25 @@ const WEAK_PASSWORDS = new Set([
 ]);
 
 /**
+ * Single source of truth for password rules. Mirrors the `register` schema in
+ * backend/src/middleware/validate.js — keep in sync.
+ */
+export const passwordSchema = z
+  .string()
+  .min(PASSWORD_MIN_LENGTH, `At least ${PASSWORD_MIN_LENGTH} characters`)
+  .regex(/[A-Z]/, 'One uppercase letter')
+  .regex(/[a-z]/, 'One lowercase letter')
+  .regex(/[0-9]/, 'One number')
+  .refine((v) => !WEAK_PASSWORDS.has(v), 'Not a commonly used password');
+
+/**
  * Returns an array of password strength issues (empty = strong enough).
+ * Derived from passwordSchema so the rules live in exactly one place.
  */
 export function validatePassword(password) {
-  const issues = [];
-  if (password.length < PASSWORD_MIN_LENGTH)
-    issues.push(`At least ${PASSWORD_MIN_LENGTH} characters`);
-  if (!/[A-Z]/.test(password)) issues.push('One uppercase letter');
-  if (!/[a-z]/.test(password)) issues.push('One lowercase letter');
-  if (!/\d/.test(password)) issues.push('One number');
-  if (WEAK_PASSWORDS.has(password)) issues.push('Not a commonly used password');
-  return issues;
+  const result = passwordSchema.safeParse(password);
+  if (result.success) return [];
+  return result.error.issues.map((i) => i.message);
 }
 
 /** Returns true if the email looks valid (RFC 5321 compliant). */
@@ -69,8 +77,8 @@ export function validateRegister({ name, email, password }) {
 
   if (!password) errors.password = 'Password is required';
   else {
-    const issues = validatePassword(password);
-    if (issues.length > 0) errors.password = `Password needs: ${issues.join(', ')}`;
+    const result = passwordSchema.safeParse(password);
+    if (!result.success) errors.password = `Password needs: ${result.error.issues.map((i) => i.message).join(', ')}`;
   }
   return errors;
 }

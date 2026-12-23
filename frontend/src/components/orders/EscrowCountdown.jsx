@@ -1,5 +1,64 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getRemaining } from '../FlashSaleCountdown';
+import { useNetwork } from '../../context/NetworkContext';
+
+/** Escrow states surfaced to the buyer (#1910). */
+export const ESCROW_STATES = ['held', 'disputed', 'released', 'refunded', 'streaming'];
+
+const STATE_LABEL = {
+  held: 'Held',
+  disputed: 'Disputed',
+  released: 'Released',
+  refunded: 'Refunded',
+  streaming: 'Streaming',
+};
+
+/** Normalises the many backend spellings onto the five user-facing states. */
+export function escrowStateOf(order = {}) {
+  const raw = String(order.escrow_state || order.escrow_status || '').toLowerCase();
+  if (raw === 'disputed' || order.dispute_id) return 'disputed';
+  if (raw === 'released' || raw === 'claimed') return 'released';
+  if (raw === 'refunded' || raw === 'refund') return 'refunded';
+  if (raw === 'streaming' || order.streaming) return 'streaming';
+  if (raw === 'held' || raw === 'funded' || raw === 'active') return 'held';
+  return null;
+}
+
+/** Exact auto-release time in the viewer's own time zone. */
+export function formatLocalTime(unixSeconds) {
+  if (unixSeconds == null) return null;
+  const d = new Date(Number(unixSeconds) * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  });
+}
+
+/**
+ * Which actions the buyer may take, given the escrow state and the clock.
+ * `nowMs` is server-corrected (see `serverNow`).
+ */
+export function availableActions({ state, autoReleaseUnix, timeoutUnix, shipped, nowMs }) {
+  const autoReleaseMs = autoReleaseUnix != null ? Number(autoReleaseUnix) * 1000 : null;
+  const timeoutMs = timeoutUnix != null ? Number(timeoutUnix) * 1000 : null;
+  const beforeAutoRelease = autoReleaseMs == null || nowMs < autoReleaseMs;
+  const afterTimeout = timeoutMs != null && nowMs >= timeoutMs;
+  return {
+    confirmDelivery: state === 'held' && beforeAutoRelease,
+    openDispute: state === 'held' && beforeAutoRelease,
+    claimRefund: state === 'held' && afterTimeout && !shipped,
+  };
+}
+
+/** Server-corrected "now" so a skewed client clock cannot mis-time the countdown. */
+export function serverNow(serverOffsetMs = 0) {
+  return Date.now() + serverOffsetMs;
+}
 
 // Refund-window messages are announced only when one of these is crossed, never per tick (#1502).
 const REFUND_THRESHOLDS = [
@@ -21,19 +80,66 @@ export function formatSpan(totalSeconds) {
  * Soroban escrow timing for a buyer. Unix-second fields come straight from the
  * order API (pg BIGINT may arrive as a string, so they are coerced here).
  */
-export default function EscrowCountdown({ timeoutUnix, autoReleaseUnix, releaseAfterUnix, onRefund, refunding = false }) {
+export default function EscrowCountdown({
+  timeoutUnix,
+  autoReleaseUnix,
+  releaseAfterUnix,
+  onRefund,
+  refunding = false,
+  state,
+  shipped = false,
+  serverOffsetMs = 0,
+  onConfirmDelivery,
+  confirming = false,
+  onOpenDispute,
+  onExpire,
+  escrowTxHash,
+  contractId,
+}) {
+  const { explorerUrl } = useNetwork();
   const [, setTick] = useState(0);
   const [announcement, setAnnouncement] = useState('');
+  const [confirmingStep, setConfirmingStep] = useState(null);
   const prevSecondsRef = useRef(null);
+  const expiredRef = useRef(false);
 
   useEffect(() => {
     const timer = setInterval(() => setTick((t) => t + 1), 60000);
     return () => clearInterval(timer);
   }, []);
 
-  const refund = getRemaining(new Date(Number(timeoutUnix) * 1000));
+  const nowMs = serverNow(serverOffsetMs);
+  const remainingTo = (unix) => {
+    const diff = Math.max(0, Number(unix) * 1000 - nowMs);
+    const totalSeconds = Math.floor(diff / 1000);
+    return { diff, totalSeconds };
+  };
+
+  const refund = remainingTo(timeoutUnix);
   const refundOpen = refund.diff <= 0;
-  const refundOpensAt = new Date(Number(timeoutUnix) * 1000).toLocaleString();
+  const refundOpensAt = formatLocalTime(timeoutUnix);
+
+  const autoRelease = autoReleaseUnix ? remainingTo(autoReleaseUnix) : null;
+  const releaseAfter = releaseAfterUnix ? remainingTo(releaseAfterUnix) : null;
+  const autoReleaseAt = formatLocalTime(autoReleaseUnix);
+
+  // Refresh order data once the countdown hits zero (#1910).
+  useEffect(() => {
+    if (expiredRef.current) return;
+    if (autoRelease && autoRelease.diff <= 0) {
+      expiredRef.current = true;
+      onExpire?.();
+    }
+  }, [autoRelease?.diff, onExpire]);
+
+  const resolvedState = state || 'held';
+  const actions = availableActions({
+    state: resolvedState,
+    autoReleaseUnix,
+    timeoutUnix,
+    shipped,
+    nowMs,
+  });
 
   useEffect(() => {
     const prev = prevSecondsRef.current;
