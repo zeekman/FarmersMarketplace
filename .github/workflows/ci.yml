@@ -342,10 +342,18 @@ jobs:
         run: bash scripts/check-escrow-error-codes.sh
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          if ! cargo fmt --all -- --check; then
+            echo "::error::cargo fmt --check failed for ${{ matrix.crate }}. Run 'cargo fmt --all' locally to fix."
+            exit 1
+          fi
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          if ! cargo clippy --workspace --all-targets -- -D warnings; then
+            echo "::error::cargo clippy -D warnings failed for ${{ matrix.crate }}. Run 'cargo clippy --workspace --all-targets -- -D warnings' locally to fix."
+            exit 1
+          fi
 
       - name: Run tests
         run: cargo test --workspace
