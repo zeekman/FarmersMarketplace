@@ -63,6 +63,84 @@
   --color-shadow-strong: #000a;
 }
 
+/* Spacing, radius and shadow tokens (#1917) */
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+  --shadow-sm: 0 1px 8px var(--color-shadow);
+  --shadow-md: 0 4px 24px var(--color-shadow-strong);
+  --shadow-lg: 0 8px 32px var(--color-shadow-strong);
+}
+
+/* High-contrast preference (#1917) */
+@media (prefers-contrast: more) {
+  :root {
+    --color-primary: #1b4332;
+    --color-primary-soft: #d8f3dc;
+    --color-primary-border: #1b4332;
+    --color-on-primary: #fff;
+    --color-success: #1b6b3a;
+    --color-danger: #8b1a10;
+    --color-danger-soft: #fee;
+    --color-warning: #7a3d00;
+    --color-warning-text: #5c3200;
+    --color-warning-soft: #fff8e1;
+    --color-warning-bg: #fff3cd;
+    --color-warning-border: #7a3d00;
+    --color-warning-strong: #7a3d00;
+    --color-surface: #fff;
+    --color-surface-muted: #f2f2f2;
+    --color-text: #000;
+    --color-text-secondary: #1a1a1a;
+    --color-text-muted: #333;
+    --color-text-faint: #333;
+    --color-text-subtle: #333;
+    --color-border: #000;
+    --color-border-input: #000;
+    --color-track: #d9d9d9;
+    --color-shadow: #0006;
+    --color-shadow-strong: #000a;
+  }
+
+  [data-theme='dark'] {
+    --color-primary: #95d5b2;
+    --color-primary-soft: #1b4332;
+    --color-primary-border: #95d5b2;
+    --color-on-primary: #000;
+    --color-success: #74c69d;
+    --color-danger: #ff8a80;
+    --color-danger-soft: #3d1f1f;
+    --color-warning: #ffd166;
+    --color-warning-text: #ffe08a;
+    --color-warning-soft: #3a2e12;
+    --color-warning-bg: #3d3212;
+    --color-warning-border: #ffd166;
+    --color-warning-strong: #ffd166;
+    --color-surface: #121212;
+    --color-surface-muted: #1c1c1c;
+    --color-text: #fff;
+    --color-text-secondary: #f0f0f0;
+    --color-text-muted: #e0e0e0;
+    --color-text-faint: #e0e0e0;
+    --color-text-subtle: #e0e0e0;
+    --color-border: #fff;
+    --color-border-input: #fff;
+    --color-track: #444;
+    --color-shadow: #000c;
+    --color-shadow-strong: #000e;
+  }
+}
+
 /* RTL Support (#1502) */
 [dir='rtl'] .icon-directional {
   transform: scaleX(-1);
