@@ -5,7 +5,9 @@ use soroban_sdk::{
     BytesN, Env, IntoVal, Map, TryFromVal, Val, Vec,
 };
 use soroban_sdk::xdr::ToXdr;
-use fm_math::{compute_fee as fm_compute_fee, BPS_DENOMINATOR};
+use fm_math::{
+    compute_fee as fm_compute_fee, BPS_DENOMINATOR, MAX_FEE_BPS, TTL_MAX, TTL_MIN,
+};
 
 #[cfg(test)]
 extern crate std;
@@ -13,9 +15,26 @@ extern crate std;
 mod stream;
 mod validate_id;
 
-// TTL thresholds for persistent escrow entries (~57–115 days at 5 s/ledger).
-const TTL_MIN: u32 = 100_000;
-const TTL_MAX: u32 = 200_000;
+// Cohesive domain modules. `lib.rs` stays a thin crate root: it declares the
+// modules and re-exports the `#[contractimpl]` entrypoints so the exported
+// symbol set and storage layout are unchanged. (#1816)
+mod admin;
+mod deposit;
+mod dispute;
+mod errors;
+mod events;
+mod evidence;
+mod index;
+mod migrate;
+mod multisig;
+mod refund;
+mod release;
+mod storage;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use storage::{TTL_MAX, TTL_MIN};
 
 /// Minimum timeout for a deposit — 1 hour in seconds. (#838)
 const MIN_TIMEOUT_SECS: u64 = 3_600;
@@ -46,6 +65,9 @@ const MAX_BATCH_MIGRATION: u32 = 20;
 /// Pending admin proposals expire after seven days.
 const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// Timelock delay for contract WASM upgrades (48 hours). (#1821)
+const UPGRADE_DELAY_SECS: u64 = 48 * 60 * 60;
+
 /// Maximum number of cooperative signer slots to prevent unbounded loop cost
 /// in multisig_release. Chosen conservatively below Soroban's per-transaction
 /// instruction budget to ensure signature verification remains efficient. (#979)
@@ -56,18 +78,6 @@ const MAX_ESCROW_PAGE_SIZE: u32 = 100;
 /// first. (#876, #1289)
 const MAX_INDEX_ENTRIES: u32 = 1_000;
 
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
-/// Upper bound on the platform fee (500 bps = 5%), per ADR 0002. Enforced by
-/// `initialize()` / `set_fee_bps()` and re-checked whenever the stored value is read.
-const MAX_FEE_BPS: u32 = 500;
-/// first. (#876)
-
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
-/// Upper bound on the platform fee (10%), enforced by `initialize()` and re-checked
-/// whenever the stored value is read.
-const MAX_FEE_BPS: u32 = 1_000;
 /// Maximum order_ids kept per address in the buyer/farmer escrow indexes. (#1289)
 /// Each deposit rewrites the whole index vector, so read/write cost grows
 /// linearly with its length. Once full, only the oldest *settled* entry is
@@ -76,11 +86,13 @@ const MAX_FEE_BPS: u32 = 1_000;
 /// The backend DB, not this index, is the system of record for full history.
 const MAX_INDEX_ENTRIES: u32 = 1_000;
 
+pub use errors::EscrowError;
 // ---------------------------------------------------------------------------
 // EscrowError discriminant registry
 // Each variant has a stable u32 code that is part of the on-chain ABI.
 // NEVER reuse a code, even after removing a variant.
 // When adding a new variant, use NEXT_CODE and increment it.
+// NEXT_CODE: 34
 // NEXT_CODE: 35
 // ---------------------------------------------------------------------------
 #[contracterror]
@@ -150,6 +162,11 @@ pub enum EscrowError {
     TokenNotAllowed = 35,
     /// Contract is paused by the admin; deposits and releases are blocked. (#1822)
     Paused = 36,
+    TokenNotAllowed = 33,
+    /// `execute_upgrade` / `cancel_upgrade` called with no pending upgrade. (#1821)
+    NoPendingUpgrade = 34,
+    /// `execute_upgrade` called before the timelock delay has elapsed. (#1821)
+    UpgradeNotReady = 35,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,6 +183,7 @@ pub enum EscrowStatus {
 // caller input reaching contract storage.
 const MAX_ORDER_ID: u64 = 1_000_000_000_000;
 
+pub use storage::DataKey;
 #[derive(Clone)]
 #[contracttype]
 pub enum DataKey {
@@ -218,6 +236,16 @@ pub enum DataKey {
     AllowedToken(Address),
     /// Emergency pause flag. When `true`, deposits and releases are blocked. (#1822)
     Paused,
+    /// Pending timelocked WASM upgrade proposal. (#1821)
+    PendingUpgrade,
+}
+
+/// A proposed contract WASM upgrade awaiting its timelock expiry. (#1821)
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingUpgrade {
+    pub new_wasm_hash: BytesN<32>,
+    pub eta: u64,
 }
 
 /// Full escrow record. `token` stores the SAC address used for this escrow (#683).
@@ -1605,7 +1633,7 @@ impl EscrowContract {
     /// This refund path remains available while the contract is paused so
     /// buyers can still recover funds. (#1822)
     pub fn refund(env: Env, order_id: u64) -> Result<(), EscrowError> {
-        Self::refund_after_timeout(env, order_id, true)
+        refund::refund(env, order_id)
     }
 
     /// Permissionless claim for timeout refunds. (#1293)
@@ -1617,7 +1645,7 @@ impl EscrowContract {
     /// This refund path remains available while the contract is paused so
     /// buyers can still recover funds. (#1822)
     pub fn claim_timeout_refund(env: Env, order_id: u64) -> Result<(), EscrowError> {
-        Self::refund_after_timeout(env, order_id, false)
+        refund::claim_timeout_refund(env, order_id)
     }
 
     fn refund_after_timeout(
@@ -1690,72 +1718,18 @@ impl EscrowContract {
     /// This refund path remains available while the contract is paused so
     /// buyers can still recover funds. (#1822)
     pub fn cancel_by_farmer(env: Env, order_id: u64) -> Result<(), EscrowError> {
-        let mut escrow: Escrow = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Escrow(order_id))
-            .ok_or(EscrowError::NotFound)?;
-        escrow.farmer.require_auth();
-
-        match escrow.status {
-            EscrowStatus::Released | EscrowStatus::Refunded => {
-                return Err(EscrowError::AlreadySettled);
-            }
-            EscrowStatus::Disputed => return Err(EscrowError::InDispute),
-            EscrowStatus::Active => {}
-        }
-
-        let stored_token: Address = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Token(order_id))
-            .ok_or(EscrowError::NotFound)?;
-        if stored_token != escrow.token {
-            return Err(EscrowError::InvalidToken);
-        }
-
-        let token_client = token::Client::new(&env, &escrow.token);
-        token_client.transfer(
-            &env.current_contract_address(),
-            &escrow.buyer,
-            &escrow.amount,
-        );
-
-        escrow.status = EscrowStatus::Refunded;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(order_id), &escrow);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Escrow(order_id), TTL_MIN, TTL_MAX);
-
-        // #1725 — farmer cancel event: ("escrow", "f_cancel") → order_id
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("f_cancel")),
-            order_id,
-        );
-        Ok(())
+        refund::cancel_by_farmer(env, order_id)
     }
 
     // ── #878: Auto-release (time-lock release) ─────────────────────────────────────
+    // Moved to `release.rs`; re-exported below so the contract ABI is unchanged.
 
     /// Default auto-release days. (#878)
     const DEFAULT_AUTO_RELEASE_DAYS: u64 = 7;
 
     /// Set the auto-release days (admin only). (#878)
     pub fn set_auto_release_days(env: Env, days: u64) -> Result<(), EscrowError> {
-        let admin_transfer: AdminTransfer = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(EscrowError::NotInitialized)?;
-        admin_transfer.current_admin.require_auth();
-        env.storage()
-            .instance()
-            .set(&DataKey::AutoReleaseDays, &days);
-        env.events()
-            .publish((symbol_short!("escrow"), symbol_short!("auto_days")), days);
-        Ok(())
+        release::set_auto_release_days(env, days)
     }
 
     /// Auto-release escrow funds to the farmer when the time-lock has expired. (#878)
@@ -1791,9 +1765,11 @@ impl EscrowContract {
             order_id,
         );
         Ok(())
+        release::auto_release(env, order_id)
     }
 
     // ── #877: Dispute evidence submission ──────────────────────────────────────────
+    // Moved to `evidence.rs`; re-exported below so the contract ABI is unchanged.
 
     /// Maximum number of evidence hashes per party per escrow. (#877, #1823)
     const MAX_EVIDENCE_PER_PARTY: u32 = 10;
@@ -1810,90 +1786,12 @@ impl EscrowContract {
         caller: Address,
         evidence_hash: BytesN<32>,
     ) -> Result<(), EscrowError> {
-        let escrow: Escrow = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Escrow(order_id))
-            .ok_or(EscrowError::NotFound)?;
-
-        if escrow.status != EscrowStatus::Disputed {
-            return Err(EscrowError::NotDisputed);
-        }
-
-        caller.require_auth();
-        let is_buyer = caller == escrow.buyer;
-        if !is_buyer && caller != escrow.farmer {
-            return Err(EscrowError::Unauthorized);
-        }
-        let submitter = caller;
-
-        // Check evidence submission window (48 hours from dispute opened)
-        let now = env.ledger().timestamp();
-        if escrow.dispute_opened_at == 0
-            || now.saturating_sub(escrow.dispute_opened_at) > Self::EVIDENCE_WINDOW_SECS
-        {
-            return Err(EscrowError::SubmissionWindowClosed);
-        }
-
-        // Check max evidence count per party
-        let count_key = if is_buyer {
-            DataKey::BuyerEvidenceCount(order_id)
-        } else {
-            DataKey::FarmerEvidenceCount(order_id)
-        };
-        let evidence_count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
-        if evidence_count >= Self::MAX_EVIDENCE_PER_PARTY {
-            return Err(EscrowError::EvidenceLimitReached);
-        }
-
-        // Store evidence hash
-        let evidence_key = if is_buyer {
-            DataKey::BuyerEvidence(order_id)
-        } else {
-            DataKey::FarmerEvidence(order_id)
-        };
-        // Store evidence as a Vec of hashes
-        let mut hashes: Vec<BytesN<32>> = env
-            .storage()
-            .persistent()
-            .get(&evidence_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        hashes.push_back(evidence_hash.clone());
-        env.storage().persistent().set(&evidence_key, &hashes);
-        env.storage()
-            .persistent()
-            .set(&count_key, &(evidence_count + 1));
-        env.storage()
-            .persistent()
-            .extend_ttl(&evidence_key, TTL_MIN, TTL_MAX);
-        env.storage()
-            .persistent()
-            .extend_ttl(&count_key, TTL_MIN, TTL_MAX);
-
-        Self::bump_escrow(&env, order_id);
-
-        // Emit event
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("evidence"), order_id),
-            (submitter, evidence_hash),
-        );
-
-        Ok(())
+        evidence::submit_evidence(env, order_id, caller, evidence_hash)
     }
 
     /// Get all evidence hashes for a disputed escrow. Returns (buyer_hashes, farmer_hashes). (#877)
     pub fn get_evidence(env: Env, order_id: u64) -> (Vec<BytesN<32>>, Vec<BytesN<32>>) {
-        let buyer_hashes: Vec<BytesN<32>> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::BuyerEvidence(order_id))
-            .unwrap_or_else(|| Vec::new(&env));
-        let farmer_hashes: Vec<BytesN<32>> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::FarmerEvidence(order_id))
-            .unwrap_or_else(|| Vec::new(&env));
-        (buyer_hashes, farmer_hashes)
+        evidence::get_evidence(env, order_id)
     }
 
     /// Open a dispute. Buyer or farmer only, and only while the escrow is
@@ -1906,46 +1804,7 @@ impl EscrowContract {
     /// Once open, the dispute blocks `auto_release` (it returns `InDispute`),
     /// so whichever of the two lands first decides the outcome.
     pub fn dispute(env: Env, order_id: u64, caller: Address) -> Result<(), EscrowError> {
-        caller.require_auth();
-        let mut escrow: Escrow = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Escrow(order_id))
-            .ok_or(EscrowError::NotFound)?;
-
-        if caller != escrow.buyer && caller != escrow.farmer {
-            return Err(EscrowError::Unauthorized);
-        }
-        match escrow.status {
-            EscrowStatus::Released | EscrowStatus::Refunded => {
-                return Err(EscrowError::AlreadySettled);
-            }
-            EscrowStatus::Disputed => return Err(EscrowError::InDispute),
-            EscrowStatus::Active => {}
-        }
-
-        // #858: capture a snapshot of the pre-dispute state before mutating it,
-        // so the arbitrator can inspect the escrow as it was when the dispute opened.
-        Self::store_snapshot(&env, order_id)?;
-
-        escrow.status = EscrowStatus::Disputed;
-        Self::bump_escrow(&env, order_id);
-        // #877: Record dispute opened timestamp for evidence window check
-        escrow.dispute_opened_at = env.ledger().timestamp();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(order_id), &escrow);
-        env.storage()
-            .persistent()
-            .extend_ttl(&DataKey::Escrow(order_id), TTL_MIN, TTL_MAX);
-
-        // #844 — dispute opened event: ("escrow", "dispute") → order_id
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("dispute")),
-            order_id,
-        );
-
-        Ok(())
+        dispute::dispute(env, order_id, caller)
     }
 
     /// Admin resolves a disputed escrow. Uses the token stored in the record (#683).
@@ -2067,57 +1926,19 @@ impl EscrowContract {
 
     /// Admin proposes a new admin (first step of two-step transfer).
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EscrowError> {
-        let mut transfer: AdminTransfer = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(EscrowError::NotInitialized)?;
-        transfer.current_admin.require_auth();
-        transfer.pending_admin = Some(new_admin.clone());
-        env.storage().instance().set(&DataKey::Admin, &transfer);
-        env.storage().instance().set(
-            &DataKey::AdminProposalExpiry,
-            &env.ledger()
-                .timestamp()
-                .saturating_add(ADMIN_PROPOSAL_TTL_SECS),
-        );
-        env.events().publish(("admin", "proposed"), new_admin);
-        Ok(())
+        admin::propose_admin(env, new_admin)
     }
 
     /// Pending admin accepts the transfer (second step).
     pub fn accept_admin(env: Env) -> Result<(), EscrowError> {
-        let mut transfer: AdminTransfer = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(EscrowError::NotInitialized)?;
-        let pending = transfer
-            .pending_admin
-            .clone()
-            .ok_or(EscrowError::NoPendingAdmin)?;
-        let expires_at: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::AdminProposalExpiry)
-            .unwrap_or(0);
-        if env.ledger().timestamp() >= expires_at {
-            return Err(EscrowError::AdminProposalExpired);
-        }
-        pending.require_auth();
-        transfer.current_admin = pending.clone();
-        transfer.pending_admin = None;
-        env.storage().instance().set(&DataKey::Admin, &transfer);
-        env.storage()
-            .instance()
-            .remove(&DataKey::AdminProposalExpiry);
-        env.events().publish(("admin", "accepted"), pending);
-        Ok(())
+        admin::accept_admin(env)
     }
 
-    /// Admin-only contract WASM upgrade. Validates `new_wasm_hash` is non-zero
-    /// before invoking the deployer API to perform the update.
-    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EscrowError> {
+    /// Admin-only: propose a timelocked contract WASM upgrade. (#1821)
+    ///
+    /// Stores the proposed hash with an ETA of `now + UPGRADE_DELAY_SECS` (48h)
+    /// so users can exit before new code goes live. Rejects a zero hash.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EscrowError> {
         let transfer: AdminTransfer = env
             .storage()
             .instance()
@@ -2130,11 +1951,81 @@ impl EscrowContract {
             return Err(EscrowError::InvalidWasmHash);
         }
 
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
-        // #1729 — was a &str tuple; symbol_short! keeps topics consistent for indexers
-        env.events()
-            .publish((symbol_short!("admin"), symbol_short!("upgrade")), ());
+        let eta = env.ledger().timestamp().saturating_add(UPGRADE_DELAY_SECS);
+        let pending = PendingUpgrade {
+            new_wasm_hash: new_wasm_hash.clone(),
+            eta,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgrade, &pending);
+
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("upg_prop")),
+            (new_wasm_hash, eta),
+        );
         Ok(())
+    }
+
+    /// Admin-only: execute a previously proposed upgrade once its timelock has
+    /// elapsed. Fails with `UpgradeNotReady` before `eta`. (#1821)
+    pub fn execute_upgrade(env: Env) -> Result<(), EscrowError> {
+        let transfer: AdminTransfer = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        transfer.current_admin.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+
+        if env.ledger().timestamp() < pending.eta {
+            return Err(EscrowError::UpgradeNotReady);
+        }
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.deployer()
+            .update_current_contract_wasm(pending.new_wasm_hash.clone());
+
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("upg_exec")),
+            pending.new_wasm_hash,
+        );
+        Ok(())
+    }
+
+    /// Admin-only: cancel a pending upgrade proposal. (#1821)
+    pub fn cancel_upgrade(env: Env) -> Result<(), EscrowError> {
+        let transfer: AdminTransfer = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        transfer.current_admin.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("upg_cncl")),
+            pending.new_wasm_hash,
+        );
+        Ok(())
+    }
+
+    /// Admin-only contract WASM upgrade. Validates `new_wasm_hash` is non-zero
+    /// before invoking the deployer API to perform the update.
+    #[cfg(test)]
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EscrowError> {
+        admin::upgrade(env, new_wasm_hash)
     }
 
     pub fn get(env: Env, order_id: u64) -> Result<Escrow, EscrowError> {
@@ -2178,31 +2069,7 @@ impl EscrowContract {
         offset: u32,
         limit: u32,
     ) -> PaginatedEscrows {
-        let all_escrows: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::BuyerEscrows(buyer))
-            .unwrap_or_else(|| Vec::new(&env));
-
-        let total = all_escrows.len() as u32;
-        let capped_limit = core::cmp::min(limit, MAX_ESCROW_PAGE_SIZE);
-        let start = offset as usize;
-        let end = core::cmp::min(
-            (offset as usize) + (capped_limit as usize),
-            all_escrows.len() as usize,
-        );
-
-        let mut page = Vec::new(&env);
-        if start < all_escrows.len() as usize {
-            for i in start..end {
-                page.push_back(all_escrows.get(i as u32).unwrap());
-            }
-        }
-
-        PaginatedEscrows {
-            escrows: page,
-            total,
-        }
+        index::get_buyer_escrows(env, buyer, offset, limit)
     }
 
     /// Read-only view: returns paginated list of order IDs for a given `farmer`. (#876, #980)
@@ -2216,31 +2083,7 @@ impl EscrowContract {
         offset: u32,
         limit: u32,
     ) -> PaginatedEscrows {
-        let all_escrows: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::FarmerEscrows(farmer))
-            .unwrap_or_else(|| Vec::new(&env));
-
-        let total = all_escrows.len() as u32;
-        let capped_limit = core::cmp::min(limit, MAX_ESCROW_PAGE_SIZE);
-        let start = offset as usize;
-        let end = core::cmp::min(
-            (offset as usize) + (capped_limit as usize),
-            all_escrows.len() as usize,
-        );
-
-        let mut page = Vec::new(&env);
-        if start < all_escrows.len() as usize {
-            for i in start..end {
-                page.push_back(all_escrows.get(i as u32).unwrap());
-            }
-        }
-
-        PaginatedEscrows {
-            escrows: page,
-            total,
-        }
+        index::get_farmer_escrows(env, farmer, offset, limit)
     }
 
     // -----------------------------------------------------------------------
@@ -2259,23 +2102,15 @@ impl EscrowContract {
     // Returns the number of entries that were actually rewritten.
     // -----------------------------------------------------------------------
     fn has_escrow_field(env: &Env, raw: &Val, field: Val) -> bool {
-        match Map::<Val, Val>::try_from_val(env, raw) {
-            Ok(map) => map.contains_key(field),
-            Err(_) => false,
-        }
+        migrate::has_escrow_field(env, raw, field)
     }
 
     fn is_legacy_escrow_record(env: &Env, raw: &Val) -> bool {
-        let released_key = symbol_short!("released").into_val(env);
-        let status_key = symbol_short!("status").into_val(env);
-        Self::has_escrow_field(env, raw, released_key)
-            && !Self::has_escrow_field(env, raw, status_key)
+        migrate::is_legacy_escrow_record(env, raw)
     }
 
     fn is_v2_escrow(env: &Env, raw: &Val) -> bool {
-        let status_key = symbol_short!("status").into_val(env);
-        let token_key = symbol_short!("token").into_val(env);
-        Self::has_escrow_field(env, raw, status_key) && Self::has_escrow_field(env, raw, token_key)
+        migrate::is_v2_escrow(env, raw)
     }
 
     /// Read-only migration dry-run for at most `MAX_BATCH_MIGRATION` IDs.
@@ -6487,5 +6322,56 @@ mod deposit_path_test {
             s.client.try_batch_release(&ids),
             Err(Ok(EscrowError::AlreadyExists))
         );
+    // ── #1821: timelocked upgrade ────────────────────────────────────────────
+
+    #[test]
+    fn upgrade_execute_before_delay_fails() {
+        let env = Env::default();
+        let contract_id = env.register(EscrowContract, ());
+        env.mock_all_auths();
+        env.as_contract(&contract_id, || {
+            setup_admin(&env);
+            let hash = BytesN::from_array(&env, &[7u8; 32]);
+            EscrowContract::propose_upgrade(env.clone(), hash).unwrap();
+            env.ledger().set_timestamp(UPGRADE_DELAY_SECS - 1);
+            assert_eq!(
+                EscrowContract::execute_upgrade(env.clone()),
+                Err(EscrowError::UpgradeNotReady)
+            );
+        });
+    }
+
+    #[test]
+    fn upgrade_execute_after_delay_succeeds() {
+        let env = Env::default();
+        let contract_id = env.register(EscrowContract, ());
+        env.mock_all_auths();
+        env.as_contract(&contract_id, || {
+            setup_admin(&env);
+            let hash = BytesN::from_array(&env, &[9u8; 32]);
+            EscrowContract::propose_upgrade(env.clone(), hash).unwrap();
+            env.ledger().set_timestamp(UPGRADE_DELAY_SECS);
+            assert_eq!(EscrowContract::execute_upgrade(env.clone()), Ok(()));
+            assert!(!env.storage().instance().has(&DataKey::PendingUpgrade));
+        });
+    }
+
+    #[test]
+    fn upgrade_cancel_clears_pending_proposal() {
+        let env = Env::default();
+        let contract_id = env.register(EscrowContract, ());
+        env.mock_all_auths();
+        env.as_contract(&contract_id, || {
+            setup_admin(&env);
+            let hash = BytesN::from_array(&env, &[3u8; 32]);
+            EscrowContract::propose_upgrade(env.clone(), hash).unwrap();
+            assert_eq!(EscrowContract::cancel_upgrade(env.clone()), Ok(()));
+            assert!(!env.storage().instance().has(&DataKey::PendingUpgrade));
+            env.ledger().set_timestamp(UPGRADE_DELAY_SECS + 1);
+            assert_eq!(
+                EscrowContract::execute_upgrade(env.clone()),
+                Err(EscrowError::NoPendingUpgrade)
+            );
+        });
     }
 }

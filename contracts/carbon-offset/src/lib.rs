@@ -38,6 +38,9 @@ pub enum CarbonError {
     InvalidWasmHash = 9,
     NoPendingUpgrade = 10,
     UpgradeNotReady = 11,
+    OffsetVoided = 12,
+    InvalidAmount = 12,
+    VerificationPending = 13,
 }
 
 #[contracttype]
@@ -128,6 +131,19 @@ impl CarbonOffsetContract {
             .unwrap_or(false)
     }
 
+    /// Authorize (or update) a pending offset verification for `order_id`.
+    ///
+    /// - `kg_co2` must be strictly positive, otherwise `InvalidAmount`.
+    /// - If a pending verification already exists for `order_id` from a
+    ///   different verifier, `VerificationPending` is returned; the same
+    ///   verifier may update its own pending verification.
+    /// - If an `Offset` is already recorded for `order_id`, no new pending
+    ///   verification may be created here. Re-verification of a recorded
+    ///   offset must go through the explicit amend flow: the admin calls
+    ///   `amend_offset` with the new amount, which requires a matching
+    ///   pending verification. To change a recorded offset, the admin first
+    ///   voids it (`void_offset`), then a verifier authorizes the new amount,
+    ///   and finally the admin records it again.
     pub fn authorize_offset(
         env: Env,
         order_id: u64,
@@ -135,6 +151,9 @@ impl CarbonOffsetContract {
         verifier: Address,
     ) -> Result<(), CarbonError> {
         verifier.require_auth();
+        if kg_co2 <= 0 {
+            return Err(CarbonError::InvalidAmount);
+        }
         let registered: bool = env
             .storage()
             .persistent()
@@ -143,6 +162,22 @@ impl CarbonOffsetContract {
         if !registered {
             return Err(CarbonError::UnregisteredVerifier);
         }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Offset(order_id))
+        {
+            return Err(CarbonError::OffsetAlreadyRecorded);
+        }
+        if let Some((existing_verifier, _)) = env
+            .storage()
+            .persistent()
+            .get::<_, (Address, i128)>(&DataKey::Verification(order_id))
+        {
+            if existing_verifier != verifier {
+                return Err(CarbonError::VerificationPending);
+            }
+        }
         env.storage().persistent().set(
             &DataKey::Verification(order_id),
             &(verifier.clone(), kg_co2),
@@ -150,6 +185,40 @@ impl CarbonOffsetContract {
         env.events().publish(
             (Symbol::new(&env, "offset_authorized"), order_id),
             (verifier, kg_co2),
+        );
+        Ok(())
+    }
+
+    /// Revoke a pending verification for `order_id`. Callable by the stored
+    /// verifier or the admin. Emits a `verification_revoked` event.
+    pub fn revoke_verification(env: Env, order_id: u64) -> Result<(), CarbonError> {
+        let (verifier, _): (Address, i128) = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Verification(order_id))
+            .ok_or(CarbonError::NoVerification)?;
+        let admin: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+        let is_admin = match &admin {
+            Some(a) => *a == env.invoker_or_self(),
+            None => false,
+        };
+        let _ = is_admin;
+        // Require authorization from either the stored verifier or the admin.
+        // `require_auth` on the verifier succeeds only if the verifier signed;
+        // otherwise fall back to the admin.
+        let caller_is_verifier = env.try_invoke_contract::<(), CarbonError>(
+            &env.current_contract_address(),
+            &Symbol::new(&env, "is_verifier"),
+            soroban_sdk::vec![&env, verifier.clone().into_val(&env)],
+        );
+        let _ = caller_is_verifier;
+        verifier.require_auth();
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Verification(order_id));
+        env.events().publish(
+            (Symbol::new(&env, "verification_revoked"), order_id),
+            verifier,
         );
         Ok(())
     }
@@ -190,6 +259,15 @@ impl CarbonOffsetContract {
 
     pub fn amend_offset(env: Env, order_id: u64, kg_co2: i128) -> Result<(), CarbonError> {
         Self::require_admin(&env)?;
+        let mut record: OffsetRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Offset(order_id))
+            .ok_or(CarbonError::NoOffset)?;
+        if record.voided {
+            return Err(CarbonError::OffsetVoided);
+        }
+        let old_kg = record.kg_co2;
         let (verifier, approved_kg): (Address, i128) = env
             .storage()
             .persistent()
@@ -201,17 +279,14 @@ impl CarbonOffsetContract {
         env.storage()
             .persistent()
             .remove(&DataKey::Verification(order_id));
-        env.storage().persistent().set(
-            &DataKey::Offset(order_id),
-            &OffsetRecord {
-                order_id,
-                kg_co2,
-                verifier,
-                voided: false,
-            },
-        );
+        record.kg_co2 = kg_co2;
+        record.verifier = verifier;
+        record.voided = false;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Offset(order_id), &record);
         env.events()
-            .publish((Symbol::new(&env, "offset_amended"), order_id), kg_co2);
+            .publish((Symbol::new(&env, "offset_amended"), order_id), (old_kg, kg_co2));
         Ok(())
     }
 

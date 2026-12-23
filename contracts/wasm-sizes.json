@@ -23,4 +23,20 @@
   },
   "forbidden_in_release_wasm": ["test-utils"],
   "notes": "test-utils must remain a dev-dependency only and must never be linked into release WASM artifacts. Size values are populated by the release build script."
+      "size_bytes": 0,
+      "updated_at": "generated-by-contracts/wasm-profile.sh --update"
+    },
+    "reward-token": {
+      "size_bytes": 0,
+      "updated_at": "generated-by-contracts/wasm-profile.sh --update"
+    },
+    "soroban-escrow": {
+      "size_bytes": 0,
+      "updated_at": "generated-by-contracts/wasm-profile.sh --update"
+    },
+    "creator-earnings": {
+      "size_bytes": 0,
+      "updated_at": "generated-by-contracts/wasm-profile.sh --update"
+    }
+  }
 }
