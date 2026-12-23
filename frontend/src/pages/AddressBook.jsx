@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { z } from 'zod';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 
@@ -49,7 +50,61 @@ function postalCodeError(country, postalCode) {
   return code && pattern && !pattern.test(code) ? 'Postal code is not valid for the selected country' : null;
 }
 
-const EMPTY_FORM = { label: '', street: '', city: '', country: '', postal_code: '', is_default: false };
+// Countries whose addresses carry a state/region field.
+const STATE_COUNTRIES = new Set(['US', 'CA', 'AU', 'IN']);
+// Countries whose addresses carry a county field.
+const COUNTY_COUNTRIES = new Set(['GB']);
+
+export const addressSchema = z
+  .object({
+    label: z.string().trim().min(1, 'Label is required').max(50, 'Label is too long'),
+    street: z.string().trim().min(1, 'Street address is required').max(200, 'Street address is too long'),
+    city: z.string().trim().min(1, 'City is required').max(100, 'City is too long'),
+    country: z.string().trim().min(1, 'Country is required'),
+    state: z.string().trim().max(100, 'State/region is too long').optional().default(''),
+    county: z.string().trim().max(100, 'County is too long').optional().default(''),
+    postal_code: z.string().trim().max(20, 'Postal code is too long').optional().default(''),
+    latitude: z.union([z.number(), z.null()]).optional().default(null),
+    longitude: z.union([z.number(), z.null()]).optional().default(null),
+    is_default: z.boolean().optional().default(false),
+  })
+  .superRefine((value, ctx) => {
+    if (STATE_COUNTRIES.has(value.country) && !value.state) {
+      ctx.addIssue({ code: 'custom', path: ['state'], message: 'State/region is required for this country' });
+    }
+    if (COUNTY_COUNTRIES.has(value.country) && !value.county) {
+      ctx.addIssue({ code: 'custom', path: ['county'], message: 'County is required for this country' });
+    }
+    const postal = postalCodeError(value.country, value.postal_code || '');
+    if (postal) ctx.addIssue({ code: 'custom', path: ['postal_code'], message: postal });
+  });
+
+export function validateAddress(form) {
+  const result = addressSchema.safeParse(form);
+  if (result.success) return { errors: {}, data: result.data };
+  const errors = {};
+  for (const issue of result.error.issues) {
+    const key = issue.path[0] || 'form';
+    if (!errors[key]) errors[key] = issue.message;
+  }
+  return { errors, data: null };
+}
+
+const EMPTY_FORM = {
+  label: '',
+  street: '',
+  city: '',
+  country: '',
+  state: '',
+  county: '',
+  postal_code: '',
+  latitude: null,
+  longitude: null,
+  is_default: false,
+};
+
+// Lazy-loaded Leaflet map pin picker (optional coordinates).
+const MapPinPicker = React.lazy(() => import('../components/MapPinPicker'));
 
 function AddressFormModal({ initial, onSave, onCancel, loading }) {
   const [form, setForm] = useState(initial || EMPTY_FORM);
