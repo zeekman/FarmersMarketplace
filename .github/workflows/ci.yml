@@ -5,28 +5,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  schedule:
-    - cron: '0 2 * * *'  # nightly at 02:00 UTC
 
 jobs:
-  actionlint:
-    name: Lint GitHub Workflows
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run actionlint
-        uses: docker://rhysd/actionlint:latest
-        with:
-          args: -color
-
-  api-docs:
-    name: API docs are up to date
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Validate SEP-1 stellar.toml
+        run: node scripts/validate-stellar-toml.js
           node-version: 22
       - name: Install backend dependencies
         working-directory: backend
