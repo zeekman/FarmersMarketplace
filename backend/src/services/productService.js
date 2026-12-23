@@ -225,7 +225,7 @@ async function fireBatchPostCreateEffects(productIds) {
 
         // Email
         if (sendBackInStockEmail) {
-          await sendBackInStockEmail(user.email, user.name, entry.name, entry.product_id).catch(
+          await sendBackInStockEmail({ email: user.email, name: user.name, productName: entry.name }).catch(
             (e) => logger.warn({ err: e }, 'Waitlist email failed after bulk import')
           );
         }

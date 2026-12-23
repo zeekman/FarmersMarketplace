@@ -75,8 +75,8 @@ jobs:
       - name: Lint backend for duplicate/unreachable code
         run: >-
           npx eslint src --no-eslintrc --parser-options ecmaVersion:latest
-          --env node,es2021
-          --rule '{"no-dupe-keys":"error","no-redeclare":"error","no-unreachable":"error","no-dupe-class-members":"error"}'
+          --env node,es2021 --rulesdir eslint-rules
+          --rule '{"no-duplicate-routes":"error","no-dupe-keys":"error","no-redeclare":"error","no-unreachable":"error","no-dupe-class-members":"error"}'
 
       # Route handlers must use the async db.query() adapter. The legacy
       # better-sqlite3 db.prepare() API does not exist on the Postgres adapter,

@@ -565,6 +565,43 @@ router.delete('/:id', auth, async (req, res) => {
   res.json({ success: true, message: 'Deleted' });
 });
 
+// Emails and pushes each interested buyer once, whichever of stock alerts, favorites
+// and the waitlist they appear in. Never throws: the restock is already committed.
+async function notifyBackInStock(product) {
+  try {
+    // One placeholder per use: the SQLite adapter binds parameters by position.
+    const { rows: recipients } = await db.query(
+      `SELECT u.id, u.email, u.name FROM users u WHERE u.id IN (
+         SELECT user_id FROM stock_alerts WHERE product_id = $1
+         UNION
+         SELECT buyer_id FROM favorites WHERE product_id = $2
+         UNION
+         SELECT buyer_id FROM waitlist_entries WHERE product_id = $3
+       )`,
+      [product.id, product.id, product.id]
+    );
+    if (recipients.length === 0) return;
+
+    // Stock alerts are one-shot; favorites and waitlist entries persist.
+    await db.query('DELETE FROM stock_alerts WHERE product_id = $1', [product.id]);
+
+    const logFailure = (channel, userId) => (e) =>
+      logger.error(`[Restock] Back-in-stock ${channel} failed`, { userId, productId: product.id, error: e.message });
+
+    // Not awaited, so delivery doesn't delay the HTTP response.
+    for (const { id, email, name } of recipients) {
+      sendBackInStockEmail({ email, name, productName: product.name }).catch(logFailure('email', id));
+      sendPushToUser(id, {
+        title: 'Back in stock',
+        body: `${product.name} is available again!`,
+        url: `/product/${product.id}`,
+      }).catch(logFailure('push', id));
+    }
+  } catch (error) {
+    logger.error('[Restock] Back-in-stock notification failed', { productId: product.id, error: error.message });
+  }
+}
+
 async function restockProduct(req, res) {
   if (req.user.role !== 'farmer') return err(res, 403, 'Only farmers can restock products', 'forbidden');
   const quantity = parseInt(req.body.quantity, 10);
@@ -575,8 +612,19 @@ async function restockProduct(req, res) {
     const product = rows[0];
     if (!product) return err(res, 404, 'Product not found or not yours', 'not_found');
 
-    const wasOutOfStock = product.quantity === 0;
-    await db.query('UPDATE products SET quantity = quantity + $1 WHERE id = $2', [quantity, req.params.id]);
+    // The conditional update succeeds for only one of several concurrent requests, so
+    // each out-of-stock -> in-stock transition notifies buyers exactly once.
+    let wasOutOfStock = false;
+    if (product.quantity === 0) {
+      const { rowCount } = await db.query(
+        'UPDATE products SET quantity = quantity + $1 WHERE id = $2 AND quantity = 0',
+        [quantity, req.params.id]
+      );
+      wasOutOfStock = rowCount > 0;
+    }
+    if (!wasOutOfStock) {
+      await db.query('UPDATE products SET quantity = quantity + $1 WHERE id = $2', [quantity, req.params.id]);
+    }
     await cache.delByPattern('products:*');
 
     let waitlistResults = null;
@@ -585,15 +633,9 @@ async function restockProduct(req, res) {
       waitlistResults = await processor.processWaitlistOnRestock(parseInt(req.params.id), quantity);
       if (!waitlistResults.success) logger.error('[Restock] Waitlist processing failed', { error: waitlistResults.error });
 
-      const { rows: subscribers } = await db.query(
-        `SELECT u.email, u.name FROM stock_alerts sa JOIN users u ON sa.user_id = u.id WHERE sa.product_id = $1`,
-        [req.params.id]
-      );
-      if (subscribers.length > 0) {
-        await db.query('DELETE FROM stock_alerts WHERE product_id = $1', [req.params.id]);
-        Promise.all(subscribers.map((s) => sendBackInStockEmail({ email: s.email, name: s.name, productName: product.name })))
-          .catch((e) => logger.error('[stock-alert] Email send failed', { error: e.message }));
-      }
+      // Runs after waitlist processing: buyers whose order was just placed automatically
+      // have left the waitlist and already received an order confirmation.
+      await notifyBackInStock(product);
     }
 
     const response = { success: true, message: 'Restocked successfully' };
@@ -918,64 +960,6 @@ router.get('/:id/batches', async (req, res) => {
     [prodRows[0].batch_id],
   );
   res.json({ success: true, data: rows });
-});
-
-// POST /api/products/:id/restock — farmer adds stock; triggers back-in-stock notifications (once per restock)
-router.post('/:id/restock', auth, async (req, res) => {
-  if (req.user.role !== 'farmer') return res.status(403).json({ error: 'Farmers only' });
-
-  const quantity = parseInt(req.body.quantity, 10);
-  if (isNaN(quantity) || quantity < 1) return res.status(400).json({ error: 'quantity must be a positive integer' });
-
-  const product = (await db.query('SELECT * FROM products WHERE id = $1 AND farmer_id = $2', [req.params.id, req.user.id])).rows[0];
-  if (!product) return res.status(404).json({ error: 'Not found or not yours' });
-
-  const wasOutOfStock = product.quantity === 0;
-  await db.query('UPDATE products SET quantity = quantity + $1 WHERE id = $2', [quantity, product.id]);
-
-  // Only notify if the product was out of stock and hasn't fired a notification for this restock yet.
-  if (!wasOutOfStock || product.restock_notified_at) {
-    return res.json({ message: 'Restocked', quantity: product.quantity + quantity });
-  }
-
-  // Stamp immediately to prevent duplicate sends on concurrent requests.
-  await db.query('UPDATE products SET restock_notified_at = CURRENT_TIMESTAMP WHERE id = $1', [product.id]);
-
-  // Gather unique buyer IDs from both favourites and waitlists.
-  const buyerIds = [
-    ...(await db.query('SELECT user_id FROM favourites WHERE product_id = $1', [product.id])).rows,
-    ...(await db.query('SELECT user_id FROM waitlists WHERE product_id = $1', [product.id])).rows,
-  ]
-    .map(r => r.user_id)
-    .filter((v, i, a) => a.indexOf(v) === i);
-
-  if (buyerIds.length === 0) return res.json({ message: 'Restocked', notified: 0 });
-
-  const updatedProduct = { ...product, quantity: product.quantity + quantity };
-
-  // Fire-and-forget — don't block the HTTP response.
-  Promise.allSettled(
-    buyerIds.map(async (userId) => {
-      const user = (await db.query('SELECT id, name, email FROM users WHERE id = $1', [userId])).rows[0];
-      if (!user) return;
-
-      const sub = (await db.query('SELECT subscription_json FROM push_subscriptions WHERE user_id = $1', [userId])).rows[0];
-
-      await Promise.allSettled([
-        sendBackInStockEmail({ user, product: updatedProduct }),
-        sendPushToUser({
-          subscription: sub ? JSON.parse(sub.subscription_json) : null,
-          payload: {
-            title: 'Back in stock',
-            body: `${updatedProduct.name} is available again!`,
-            url: `/products/${updatedProduct.id}`,
-          },
-        }),
-      ]);
-    })
-  ).catch(err => logger.error('Restock notification error', { error: err.message }));
-
-  res.json({ message: 'Restocked', notified: buyerIds.length });
 });
 
 module.exports = router;
