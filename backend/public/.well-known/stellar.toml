@@ -1,0 +1,14 @@
+# Stellar TOML for SEP-10 Web Authentication (Freighter / non-custodial wallets)
+# See issue #1863 and #1864.
+
+# Home domain used in SEP-10 challenge transactions.
+HOME_DOMAIN="${HOME_DOMAIN}"
+
+# Server signing key used to sign SEP-10 challenges (SIGNING_KEY).
+SIGNING_KEY="${SIGNING_KEY}"
+
+# SEP-10 web authentication endpoint.
+WEB_AUTH_ENDPOINT="${WEB_AUTH_ENDPOINT}"
+
+# Supported networks.
+NETWORK_PASSPHRASE="${NETWORK_PASSPHRASE}"
