@@ -23,17 +23,34 @@
 //! Data: `(creator: Address, amount_claimed: i128)`
 //! Emitted whenever a creator claims their balance.
 //!
-//! ### upgrade
-//! Topic: `("creator_earnings", "upgrade")`
-//! Data: `()`
-//! Emitted whenever the contract is upgraded.
+//! ### upgrade_proposed
+//! Topic: `("creator_earnings", "upgrade_proposed")`
+//! Data: `(new_wasm_hash: BytesN<32>, eta: u64)`
+//! Emitted when the platform proposes a new WASM hash.
+//!
+//! ### upgrade_executed
+//! Topic: `("creator_earnings", "upgrade_executed")`
+//! Data: `(new_wasm_hash: BytesN<32>)`
+//! Emitted when a proposed upgrade is applied after the timelock.
+//!
+//! ### upgrade_cancelled
+//! Topic: `("creator_earnings", "upgrade_cancelled")`
+//! Data: `(new_wasm_hash: BytesN<32>)`
+//! Emitted when a pending upgrade proposal is cancelled.
 //!
 //! ## Upgrade
 //!
-//! The contract supports in-place upgrades via the `upgrade()` function, which is
-//! gated by platform authentication. This allows fixing bugs and security issues
-//! without requiring creators to migrate to a new contract address, preserving
-//! balance history and integrity.
+//! The contract supports in-place upgrades via a timelocked
+//! propose/execute/cancel flow, gated by platform authentication:
+//!
+//!   1. `propose_upgrade(new_wasm_hash)` records the hash and an ETA of
+//!      `now + UPGRADE_DELAY_SECS` (48 hours).
+//!   2. `execute_upgrade()` applies the WASM only once the ETA has passed.
+//!   3. `cancel_upgrade()` clears the pending proposal at any time.
+//!
+//! The delay gives creators time to exit before new code goes live. This allows
+//! fixing bugs and security issues without requiring creators to migrate to a
+//! new contract address, preserving balance history and integrity.
 
 #![no_std]
 
@@ -48,6 +65,8 @@ use fm_math::{MAX_FEE_BPS, TTL_MAX, TTL_MIN};
 /// keeps the transaction under Stellar's operation limit.
 const MAX_BATCH_CREDIT: u32 = 20;
 const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Timelock delay between proposing and executing a contract upgrade (48h).
+pub const UPGRADE_DELAY_SECS: u64 = 48 * 60 * 60;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -81,6 +100,10 @@ pub enum EarningsError {
     NoPendingAdmin = 10,
     /// The pending platform transfer has expired.
     AdminProposalExpired = 11,
+    /// There is no pending upgrade proposal.
+    NoPendingUpgrade = 12,
+    /// The pending upgrade's timelock has not elapsed yet.
+    UpgradeNotReady = 13,
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +129,16 @@ pub enum DataKey {
     PendingPlatform,
     /// Expiration timestamp for the pending platform proposal.
     PlatformProposalExpiry,
+    /// Pending timelocked upgrade proposal.
+    PendingUpgrade,
+}
+
+/// A proposed contract upgrade awaiting its timelock ETA.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingUpgrade {
+    pub new_wasm_hash: BytesN<32>,
+    pub eta: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -470,6 +503,12 @@ impl CreatorEarningsContract {
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EarningsError> {
         Self::bump_instance(&env);
         let platform: Address = env.storage()
+    /// Admin-gated: propose a timelocked contract upgrade.
+    /// Only the current platform address can propose. `new_wasm_hash` must not
+    /// be all zeros. The upgrade becomes executable after `UPGRADE_DELAY_SECS`.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EarningsError> {
+        let platform: Address = env
+            .storage()
             .instance()
             .get(&DataKey::Platform)
             .ok_or(EarningsError::NotInitialised)?;
@@ -481,15 +520,81 @@ impl CreatorEarningsContract {
             return Err(EarningsError::InvalidWasmHash);
         }
 
-        // #1237 — confirmed: this always emits the documented
-        // ("creator_earnings", "upgrade") event on a successful upgrade.
-        // update_current_contract_wasm() only swaps the Wasm at the end of
-        // the top-level invocation (the rest of this call still runs old
-        // code), so publishing the event after it here does not let a
-        // listener observe the new code before the event, or vice versa.
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
-        env.events().publish(("creator_earnings", "upgrade"), ());
+        let eta = env.ledger().timestamp().saturating_add(UPGRADE_DELAY_SECS);
+        env.storage().instance().set(
+            &DataKey::PendingUpgrade,
+            &PendingUpgrade {
+                new_wasm_hash: new_wasm_hash.clone(),
+                eta,
+            },
+        );
+        env.events()
+            .publish(("creator_earnings", "upgrade_proposed"), (new_wasm_hash, eta));
         Ok(())
+    }
+
+    /// Admin-gated: execute a previously proposed upgrade once its ETA has passed.
+    pub fn execute_upgrade(env: Env) -> Result<(), EarningsError> {
+        let platform: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Platform)
+            .ok_or(EarningsError::NotInitialised)?;
+
+        platform.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EarningsError::NoPendingUpgrade)?;
+
+        if env.ledger().timestamp() < pending.eta {
+            return Err(EarningsError::UpgradeNotReady);
+        }
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+
+        // update_current_contract_wasm() only swaps the Wasm at the end of the
+        // top-level invocation (the rest of this call still runs old code), so
+        // publishing the event after it here does not let a listener observe
+        // the new code before the event, or vice versa.
+        env.deployer()
+            .update_current_contract_wasm(pending.new_wasm_hash.clone());
+        env.events().publish(
+            ("creator_earnings", "upgrade_executed"),
+            pending.new_wasm_hash,
+        );
+        Ok(())
+    }
+
+    /// Admin-gated: cancel a pending upgrade proposal.
+    pub fn cancel_upgrade(env: Env) -> Result<(), EarningsError> {
+        let platform: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Platform)
+            .ok_or(EarningsError::NotInitialised)?;
+
+        platform.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EarningsError::NoPendingUpgrade)?;
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.events().publish(
+            ("creator_earnings", "upgrade_cancelled"),
+            pending.new_wasm_hash,
+        );
+        Ok(())
+    }
+
+    /// Read-only: return the pending upgrade proposal, if any.
+    pub fn pending_upgrade(env: Env) -> Option<PendingUpgrade> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
     }
 
     /// Read-only view of the contract configuration. (CT-28)
@@ -1474,39 +1579,110 @@ mod test {
         assert_eq!(result.unwrap(), 1_000);
     }
 
-    // ── #964: upgrade() function ────────────────────────────────────────────
+    // ── #1821: timelocked upgrade ───────────────────────────────────────────
 
-    /// #964: upgrade() requires platform auth.
+    /// propose_upgrade() rejects the zero hash.
     #[test]
-    fn upgrade_requires_platform_auth() {
-        let (env, _platform, _) = setup();
-        let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
-
-        // With mock_all_auths, this should succeed.
-        let result = CreatorEarningsContract::upgrade(env.clone(), fake_hash.clone());
-        assert!(result.is_ok());
-    }
-
-    /// #964: upgrade() rejects zero hash.
-    #[test]
-    fn upgrade_rejects_zero_hash() {
-        let (env, _platform, _) = setup();
+    fn propose_upgrade_rejects_zero_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
         let zero_hash = BytesN::<32>::from_array(&env, &[0u8; 32]);
 
-        let result = CreatorEarningsContract::upgrade(env, zero_hash);
+        let result = CreatorEarningsContract::propose_upgrade(env, zero_hash);
         assert_eq!(result, Err(EarningsError::InvalidWasmHash));
     }
 
-    /// #964: upgrade() fails if contract not initialized.
+    /// propose_upgrade() fails if the contract is not initialized.
     #[test]
-    fn upgrade_fails_if_not_initialized() {
+    fn propose_upgrade_fails_if_not_initialized() {
         let env = Env::default();
         env.mock_all_auths();
         env.register(CreatorEarningsContract, ());
-
         let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
 
-        let result = CreatorEarningsContract::upgrade(env, fake_hash);
+        let result = CreatorEarningsContract::propose_upgrade(env, fake_hash);
         assert_eq!(result, Err(EarningsError::NotInitialised));
+    }
+
+    /// execute_upgrade() fails when there is no pending proposal.
+    #[test]
+    fn execute_upgrade_without_proposal_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+
+        let result = CreatorEarningsContract::execute_upgrade(env);
+        assert_eq!(result, Err(EarningsError::NoPendingUpgrade));
+    }
+
+    /// execute_upgrade() fails before the timelock ETA has elapsed.
+    #[test]
+    fn execute_upgrade_before_delay_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
+
+        CreatorEarningsContract::propose_upgrade(env.clone(), fake_hash.clone()).unwrap();
+
+        // Still inside the delay window.
+        env.ledger().set_timestamp(UPGRADE_DELAY_SECS - 1);
+        let result = CreatorEarningsContract::execute_upgrade(env.clone());
+        assert_eq!(result, Err(EarningsError::UpgradeNotReady));
+
+        // Proposal is still pending after the failed attempt.
+        let pending = CreatorEarningsContract::pending_upgrade(env).unwrap();
+        assert_eq!(pending.new_wasm_hash, fake_hash);
+    }
+
+    /// execute_upgrade() succeeds once the timelock ETA has passed and clears
+    /// the pending proposal.
+    #[test]
+    fn execute_upgrade_after_delay_succeeds() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
+
+        CreatorEarningsContract::propose_upgrade(env.clone(), fake_hash.clone()).unwrap();
+        let pending = CreatorEarningsContract::pending_upgrade(env.clone()).unwrap();
+        assert_eq!(pending.eta, UPGRADE_DELAY_SECS);
+
+        env.ledger().set_timestamp(UPGRADE_DELAY_SECS);
+        let result = CreatorEarningsContract::execute_upgrade(env.clone());
+        assert!(result.is_ok());
+        assert!(CreatorEarningsContract::pending_upgrade(env).is_none());
+    }
+
+    /// cancel_upgrade() clears the pending proposal so it can no longer execute.
+    #[test]
+    fn cancel_upgrade_clears_proposal() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+        let fake_hash = BytesN::<32>::from_array(&env, &[1u8; 32]);
+
+        CreatorEarningsContract::propose_upgrade(env.clone(), fake_hash).unwrap();
+        assert!(CreatorEarningsContract::pending_upgrade(env.clone()).is_some());
+
+        CreatorEarningsContract::cancel_upgrade(env.clone()).unwrap();
+        assert!(CreatorEarningsContract::pending_upgrade(env.clone()).is_none());
+
+        // After the delay, execution must fail because the proposal is gone.
+        env.ledger().set_timestamp(UPGRADE_DELAY_SECS);
+        let result = CreatorEarningsContract::execute_upgrade(env);
+        assert_eq!(result, Err(EarningsError::NoPendingUpgrade));
+    }
+
+    /// cancel_upgrade() fails when there is no pending proposal.
+    #[test]
+    fn cancel_upgrade_without_proposal_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        CreatorEarningsContract::init(env.clone(), Address::generate(&env)).unwrap();
+
+        let result = CreatorEarningsContract::cancel_upgrade(env);
+        assert_eq!(result, Err(EarningsError::NoPendingUpgrade));
     }
 }

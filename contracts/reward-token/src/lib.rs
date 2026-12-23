@@ -3,6 +3,7 @@
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, symbol_short, Address,
     Env, String, Symbol,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol,
 };
 use fm_math::compute_fee as fm_compute_fee;
 
@@ -24,6 +25,17 @@ pub enum TokenError {
     VestingAlreadySet = 9,
     Unauthorized = 10,
     // NEXT_CODE: 11
+pub enum RewardError {
+    InvalidAmount = 1,
+    Overflow = 2,
+    InsufficientBalance = 3,
+    InsufficientAllowance = 4,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    TotalSupply,
 }
 
 #[contracttype]
@@ -63,6 +75,17 @@ fn get_config(e: &Env) -> TokenConfig {
 
 fn read_balance(e: &Env, id: &Address) -> i128 {
     e.storage().persistent().get(&id.clone()).unwrap_or(0)
+}
+
+fn read_total_supply(e: &Env) -> i128 {
+    e.storage()
+        .instance()
+        .get(&DataKey::TotalSupply)
+        .unwrap_or(0)
+}
+
+fn write_total_supply(e: &Env, amount: i128) {
+    e.storage().instance().set(&DataKey::TotalSupply, &amount);
 }
 
 fn write_balance(e: &Env, id: &Address, amount: i128) {
@@ -155,6 +178,10 @@ impl RewardToken {
         read_balance(&e, &id)
     }
 
+    pub fn total_supply(e: Env) -> i128 {
+        read_total_supply(&e)
+    }
+
     pub fn allowance(e: Env, from: Address, spender: Address) -> i128 {
         let data = read_allowance(&e, &from, &spender);
         if data.expiration_ledger != 0 && data.expiration_ledger < e.ledger().sequence() {
@@ -242,6 +269,18 @@ impl RewardToken {
             .checked_add(amount)
             .ok_or(TokenError::Overflow)?;
         write_balance(&e, &to, new_balance);
+    pub fn mint(e: Env, to: Address, amount: i128) -> Result<(), RewardError> {
+        let config = get_config(&e);
+        config.admin.require_auth();
+        if amount <= 0 {
+            return Err(RewardError::InvalidAmount);
+        }
+        let balance = read_balance(&e, &to);
+        let new_balance = balance.checked_add(amount).ok_or(RewardError::Overflow)?;
+        let supply = read_total_supply(&e);
+        let new_supply = supply.checked_add(amount).ok_or(RewardError::Overflow)?;
+        write_balance(&e, &to, new_balance);
+        write_total_supply(&e, new_supply);
         e.events()
             .publish((symbol_short!("mint"), config.admin, to), amount);
         Ok(())
@@ -322,12 +361,28 @@ impl RewardToken {
         if fee > 0 {
             let fee_balance = read_balance(e, &config.fee_recipient);
             let new_fee_balance = fee_balance.checked_add(fee).ok_or(TokenError::Overflow)?;
+        let new_to_balance = to_balance
+            .checked_add(net)
+            .expect("balance overflow");
+        write_balance(e, to, new_to_balance);
+        if fee > 0 {
+            let fee_balance = read_balance(e, &config.fee_recipient);
+            let new_fee_balance = fee_balance.checked_add(fee).expect("balance overflow");
             write_balance(e, &config.fee_recipient, new_fee_balance);
         }
 
+        // Emit the net amount credited to the recipient so that replaying
+        // transfer events reproduces balances exactly.
         e.events()
             .publish((symbol_short!("transfer"), from.clone(), to.clone()), amount);
         Ok(())
+            .publish((symbol_short!("transfer"), from.clone(), to.clone()), net);
+        if fee > 0 {
+            e.events().publish(
+                (symbol_short!("transfer"), from.clone(), config.fee_recipient.clone()),
+                fee,
+            );
+        }
     }
 
     fn do_burn(e: &Env, from: &Address, amount: i128) -> Result<(), TokenError> {
@@ -339,6 +394,9 @@ impl RewardToken {
             return Err(TokenError::InsufficientBalance);
         }
         write_balance(e, from, balance - amount);
+        let supply = read_total_supply(e);
+        let new_supply = supply.checked_sub(amount).expect("supply underflow");
+        write_total_supply(e, new_supply);
         e.events()
             .publish((symbol_short!("burn"), from.clone()), amount);
         Ok(())
@@ -601,5 +659,191 @@ mod test {
         assert_eq!(updated.total, 2_000);
         assert_eq!(updated.claimed, 250);
         assert_eq!(updated.end_ledger, 200);
+    }
+
+    #[test]
+    fn mint_zero_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user, _spender) = setup(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        let res = client.try_mint(&user, &0i128);
+        assert_eq!(res, Err(Ok(RewardError::InvalidAmount)));
+        assert_eq!(client.balance(&user), 0);
+        assert_eq!(client.total_supply(), 0);
+    }
+
+    #[test]
+    fn mint_negative_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user, _spender) = setup(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        let res = client.try_mint(&user, &-1i128);
+        assert_eq!(res, Err(Ok(RewardError::InvalidAmount)));
+        assert_eq!(client.balance(&user), 0);
+        assert_eq!(client.total_supply(), 0);
+    }
+
+    #[test]
+    fn mint_overflow_returns_typed_error() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user, _spender) = setup(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        client.mint(&user, &i128::MAX);
+        assert_eq!(client.balance(&user), i128::MAX);
+        assert_eq!(client.total_supply(), i128::MAX);
+        let res = client.try_mint(&user, &1i128);
+        assert_eq!(res, Err(Ok(RewardError::Overflow)));
+        assert_eq!(client.balance(&user), i128::MAX);
+    }
+
+    #[test]
+    fn total_supply_tracks_mint_burn_and_fees() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let admin = Address::generate(&e);
+        let user = Address::generate(&e);
+        let other = Address::generate(&e);
+        let fee_recipient = Address::generate(&e);
+        let contract_id = e.register(RewardToken, ());
+        let client = RewardTokenClient::new(&e, &contract_id);
+        client.initialize(
+            &admin,
+            &String::from_str(&e, "Reward Token"),
+            &String::from_str(&e, "RWD"),
+            &7u32,
+            &100u32, // 1% fee
+            &fee_recipient,
+        );
+
+        client.mint(&user, &10_000i128);
+        assert_eq!(client.total_supply(), 10_000i128);
+
+        client.transfer(&user, &other, &1_000i128);
+        // Fee moves value between accounts; supply is unchanged.
+        assert_eq!(client.total_supply(), 10_000i128);
+        assert_eq!(client.balance(&user), 9_000i128);
+        assert_eq!(client.balance(&other), 990i128);
+        assert_eq!(client.balance(&fee_recipient), 10i128);
+
+        client.burn(&user, &500i128);
+        assert_eq!(client.total_supply(), 9_500i128);
+    }
+
+    #[test]
+    fn supply_equals_sum_of_balances_after_random_ops() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let admin = Address::generate(&e);
+        let a = Address::generate(&e);
+        let b = Address::generate(&e);
+        let c = Address::generate(&e);
+        let fee_recipient = Address::generate(&e);
+        let contract_id = e.register(RewardToken, ());
+        let client = RewardTokenClient::new(&e, &contract_id);
+        client.initialize(
+            &admin,
+            &String::from_str(&e, "Reward Token"),
+            &String::from_str(&e, "RWD"),
+            &7u32,
+            &25u32,
+            &fee_recipient,
+        );
+
+        let accounts = [a.clone(), b.clone(), c.clone(), fee_recipient.clone()];
+        // Deterministic pseudo-random sequence (LCG) so the test is reproducible.
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+
+        for _ in 0..200 {
+            let op = next() % 3;
+            let i = (next() as usize) % accounts.len();
+            let j = (next() as usize) % accounts.len();
+            let amount = (next() % 1_000) as i128 + 1;
+            match op {
+                0 => {
+                    client.mint(&accounts[i], &amount);
+                }
+                1 => {
+                    if client.balance(&accounts[i]) >= amount {
+                        client.transfer(&accounts[i], &accounts[j], &amount);
+                    }
+                }
+                _ => {
+                    if client.balance(&accounts[i]) >= amount {
+                        client.burn(&accounts[i], &amount);
+                    }
+                }
+            }
+            let sum: i128 = accounts.iter().map(|acc| client.balance(acc)).sum();
+            assert_eq!(sum, client.total_supply());
+        }
+    }
+
+    #[test]
+    fn replaying_transfer_events_reproduces_balances() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::{TryFromVal, Val};
+
+        let e = Env::default();
+        e.mock_all_auths();
+        let admin = Address::generate(&e);
+        let user = Address::generate(&e);
+        let other = Address::generate(&e);
+        let fee_recipient = Address::generate(&e);
+        let contract_id = e.register(RewardToken, ());
+        let client = RewardTokenClient::new(&e, &contract_id);
+        client.initialize(
+            &admin,
+            &String::from_str(&e, "Reward Token"),
+            &String::from_str(&e, "RWD"),
+            &7u32,
+            &250u32, // 2.5% fee
+            &fee_recipient,
+        );
+
+        client.mint(&user, &10_000i128);
+        client.transfer(&user, &other, &4_000i128);
+        client.transfer(&other, &user, &1_000i128);
+
+        // Replay transfer events from scratch.
+        let mut replayed: std::collections::BTreeMap<Address, i128> = std::collections::BTreeMap::new();
+        for event in e.events().all().iter() {
+            let topics = event.1;
+            if topics.len() != 3 {
+                continue;
+            }
+            let tag = Symbol::try_from_val(&e, &topics.get(0).unwrap());
+            if tag != Ok(symbol_short!("transfer")) {
+                continue;
+            }
+            let from = Address::try_from_val(&e, &topics.get(1).unwrap()).unwrap();
+            let to = Address::try_from_val(&e, &topics.get(2).unwrap()).unwrap();
+            let amount = i128::try_from_val(&e, &event.2).unwrap();
+            *replayed.entry(from).or_insert(0) -= amount;
+            *replayed.entry(to).or_insert(0) += amount;
+        }
+
+        // Starting from the minted balance, replaying transfers must match.
+        let mut expected: std::collections::BTreeMap<Address, i128> =
+            std::collections::BTreeMap::new();
+        expected.insert(user.clone(), 10_000i128);
+        for (addr, delta) in replayed {
+            *expected.entry(addr).or_insert(0) += delta;
+        }
+        for addr in [user.clone(), other.clone(), fee_recipient.clone()] {
+            assert_eq!(
+                client.balance(&addr),
+                *expected.get(&addr).unwrap_or(&0),
+                "balance mismatch for {:?}",
+                addr
+            );
+        }
+        let _ = Val::VOID;
     }
 }
