@@ -56,6 +56,7 @@ const { transition } = require('../models/orderStatus');
 const { parsePagination, sendPaginated } = require('../utils/pagination');
 const sse = require('../utils/sse');
 const { getRewardSummary, maxRedeemableTokens, redeemRewardTokens, reissueRedeemedTokens } = require('../utils/rewardTokens');
+const { getEscrowPaused } = require('../utils/escrowPause');
 
 // XLM per kg per km
 const SHIPPING_RATE = 0.001;
@@ -101,6 +102,26 @@ async function restoreProductStock(productId, quantity) {
     [quantity, productId]
   );
   if (rows[0]) broadcastStockUpdate(productId, rows[0].quantity);
+}
+
+// #1822: emergency pause circuit breaker for escrow deposits/releases.
+// Refund-type exits (claim_timeout_refund, refund) intentionally stay available.
+async function rejectIfEscrowPaused(res) {
+  let paused = false;
+  try {
+    paused = await getEscrowPaused();
+  } catch (e) {
+    logger.warn('[orders] Unable to read escrow paused state', { error: e.message });
+    return false;
+  }
+  if (!paused) return false;
+  err(
+    res,
+    503,
+    'Escrow deposits are temporarily paused for maintenance. Please try again later.',
+    'escrow_paused'
+  );
+  return true;
 }
 
 // GET /api/orders/fee-preview
@@ -161,6 +182,8 @@ async function handleBundleOrder(req, res, bundle_id, address_id, coupon_code, u
   );
   const bundle = bundleRows[0];
   if (!bundle) return err(res, 404, 'Bundle not found', 'not_found');
+
+  if (use_soroban_escrow && (await rejectIfEscrowPaused(res))) return;
 
   const { rows: bundleItems } = await db.query(
     `SELECT bi.*, p.name as product_name, p.quantity as stock, p.price as product_price,
@@ -423,6 +446,8 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
   if (bundle_id) {
     return await handleBundleOrder(req, res, bundle_id, address_id, coupon_code, use_soroban_escrow, idempotencyKey);
   }
+
+  if (use_soroban_escrow && (await rejectIfEscrowPaused(res))) return;
 
   const { rows: prodRows } = await db.query(
     `SELECT p.*, u.stellar_public_key as farmer_wallet, u.id as farmer_id
@@ -1273,6 +1298,7 @@ router.post('/:id/escrow', auth, async (req, res) => {
   const order = rows[0];
   if (!order) return err(res, 404, 'Order not found', 'not_found');
   if (order.escrow_status === 'funded') return err(res, 409, 'Escrow already funded', 'already_funded');
+  if (await rejectIfEscrowPaused(res)) return;
 
   const { rows: buyerRows } = await db.query(
     'SELECT stellar_public_key FROM users WHERE id = $1',

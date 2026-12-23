@@ -377,3 +377,135 @@ impl CarbonOffsetContract {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::Env;
+    use test_utils::{advance_ledgers, advance_time, setup_env};
+
+    fn setup() -> (Env, Address, CarbonOffsetContractClient<'static>) {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let contract_id = env.register(CarbonOffsetContract, ());
+        let client = CarbonOffsetContractClient::new(&env, &contract_id);
+        client.init(&admin);
+        (env, admin, client)
+    }
+
+    #[test]
+    fn init_sets_admin_and_rejects_double_init() {
+        let (env, admin, client) = setup();
+        assert_eq!(client.try_init(&admin), Err(Ok(CarbonError::AlreadyInitialized)));
+        let _ = env;
+    }
+
+    #[test]
+    fn verifier_lifecycle() {
+        let (env, admin, client) = setup();
+        let verifier = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.add_verifier(&verifier);
+        assert!(client.is_verifier(&verifier));
+
+        client.remove_verifier(&verifier);
+        assert!(!client.is_verifier(&verifier));
+        let _ = admin;
+    }
+
+    #[test]
+    fn authorize_and_record_offset() {
+        let (env, _admin, client) = setup();
+        let verifier = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.add_verifier(&verifier);
+        client.authorize_offset(&1, &100, &verifier);
+        client.record_offset(&1, &100);
+
+        let record = client.get_offset(&1).unwrap();
+        assert_eq!(record.kg_co2, 100);
+        assert!(!record.voided);
+    }
+
+    #[test]
+    fn record_offset_rejects_mismatch_and_duplicate() {
+        let (env, _admin, client) = setup();
+        let verifier = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.add_verifier(&verifier);
+        client.authorize_offset(&1, &100, &verifier);
+        assert_eq!(
+            client.try_record_offset(&1, &50),
+            Err(Ok(CarbonError::KgCo2Mismatch))
+        );
+        client.record_offset(&1, &100);
+        assert_eq!(
+            client.try_record_offset(&1, &100),
+            Err(Ok(CarbonError::OffsetAlreadyRecorded))
+        );
+    }
+
+    #[test]
+    fn void_offset_marks_record_voided() {
+        let (env, _admin, client) = setup();
+        let verifier = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.add_verifier(&verifier);
+        client.authorize_offset(&1, &100, &verifier);
+        client.record_offset(&1, &100);
+        client.void_offset(&1);
+
+        assert!(client.get_offset(&1).unwrap().voided);
+    }
+
+    #[test]
+    fn upgrade_requires_delay() {
+        let (env, _admin, client) = setup();
+        env.mock_all_auths();
+
+        let hash = BytesN::from_array(&env, &[7u8; 32]);
+        client.propose_upgrade(&hash);
+
+        assert_eq!(
+            client.try_execute_upgrade(),
+            Err(Ok(CarbonError::UpgradeNotReady))
+        );
+
+        advance_time(&env, UPGRADE_DELAY);
+        advance_ledgers(&env, 1);
+
+        client.execute_upgrade();
+    }
+
+    #[test]
+    fn propose_upgrade_rejects_zero_hash() {
+        let (env, _admin, client) = setup();
+        env.mock_all_auths();
+
+        let zero = BytesN::from_array(&env, &[0u8; 32]);
+        assert_eq!(
+            client.try_propose_upgrade(&zero),
+            Err(Ok(CarbonError::InvalidWasmHash))
+        );
+    }
+
+    #[test]
+    fn cancel_upgrade_clears_pending() {
+        let (env, _admin, client) = setup();
+        env.mock_all_auths();
+
+        let hash = BytesN::from_array(&env, &[9u8; 32]);
+        client.propose_upgrade(&hash);
+        client.cancel_upgrade();
+
+        assert_eq!(
+            client.try_execute_upgrade(),
+            Err(Ok(CarbonError::NoPendingUpgrade))
+        );
+    }
+}
