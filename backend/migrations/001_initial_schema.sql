@@ -131,3 +131,34 @@ CREATE TABLE IF NOT EXISTS stock_alerts (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(user_id, product_id)
 );
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  buyer_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  product_id        INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  quantity          INTEGER NOT NULL DEFAULT 1,
+  interval_days     INTEGER NOT NULL DEFAULT 30,
+  status            TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','past_due','paused','cancelled')),
+  next_renewal_at   DATETIME,
+  past_due_since    DATETIME,
+  created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS subscription_renewal_attempts (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  subscription_id INTEGER NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+  period_start    DATETIME NOT NULL,
+  attempt_number  INTEGER NOT NULL DEFAULT 1,
+  status          TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','succeeded','failed')),
+  error_type      TEXT CHECK(error_type IN ('transient','permanent')),
+  error_message   TEXT,
+  order_id        INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+  next_retry_at   DATETIME,
+  created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+  updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(subscription_id, period_start, attempt_number)
+);
+
+CREATE INDEX IF NOT EXISTS idx_subscriptions_next_renewal ON subscriptions(status, next_renewal_at);
+CREATE INDEX IF NOT EXISTS idx_renewal_attempts_sub_period ON subscription_renewal_attempts(subscription_id, period_start);
