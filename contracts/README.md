@@ -7,7 +7,7 @@ Two payout paths exist. They are not interchangeable and currently do not compos
 `escrow::release` / `release_to_stream` settle an order in one transaction:
 
 - `fee_amount` → fee destination (platform), transferred immediately.
-- `royalty_amount` → cooperative (when the escrow has cooperative accounting), transferred immediately.
+- `royalty_amount` → cooperative (when the escrow has cooperative accounting via `set_coop`), transferred immediately.
 - `farmer_amount` → farmer, transferred immediately (or booked as a payment stream's deposit for `release_to_stream`).
 - A best-effort reward mint follows (reward-token, minter = escrow).
 
@@ -45,3 +45,7 @@ Persistent entries that are never bumped are archived once their TTL runs out; r
 - Token custody: escrow must transfer the gross amount to creator-earnings before calling `credit`, or the ledger has no backing funds. Decide whether this replaces or sits beside the direct transfer per order.
 - Fee source: escrow's fee and creator-earnings' `fee_bps` must not both be charged on the same order.
 - Integration test: deploy token, escrow, creator-earnings and reward-token, wire as `deploy.sh` does, then deposit → release → credit → claim, asserting buyer, farmer, platform and cooperative balances and total conservation.
+
+## Cooperative releases
+
+Cooperative payouts are handled entirely by escrow: `set_coop` registers a cooperative's multisig configuration on the escrow, and `multisig_release` releases funds once the configured signers approve. The standalone `contracts/cooperative` crate was deprecated under ADR-0001 (#1717) and has been removed in this PR; escrow's per-cooperative `multisig_release` is the only authoritative multisig implementation.

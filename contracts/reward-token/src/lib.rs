@@ -10,6 +10,13 @@ use fm_math::compute_fee as fm_compute_fee;
 /// Ledgers per second approximation is not needed; vesting is expressed in ledgers.
 const DAY_IN_LEDGERS: u32 = 17_280;
 
+/// TTL extension thresholds and amounts for storage entries.
+const INSTANCE_TTL_THRESHOLD: u32 = DAY_IN_LEDGERS;
+const INSTANCE_TTL_EXTEND: u32 = DAY_IN_LEDGERS * 30;
+const PERSISTENT_TTL_THRESHOLD: u32 = DAY_IN_LEDGERS;
+const PERSISTENT_TTL_EXTEND: u32 = DAY_IN_LEDGERS * 30;
+const TEMPORARY_TTL_THRESHOLD: u32 = DAY_IN_LEDGERS;
+const TEMPORARY_TTL_EXTEND: u32 = DAY_IN_LEDGERS * 30;
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -66,6 +73,41 @@ pub struct TokenConfig {
     pub fee_recipient: Address,
 }
 
+fn extend_instance_ttl(e: &Env) {
+    e.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND);
+}
+
+fn extend_balance_ttl(e: &Env, id: &Address) {
+    e.storage()
+        .persistent()
+        .extend_ttl(&id.clone(), PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+}
+
+fn extend_vesting_ttl(e: &Env, id: &Address) {
+    e.storage().persistent().extend_ttl(
+        &(symbol_short!("VEST"), id.clone()),
+        PERSISTENT_TTL_THRESHOLD,
+        PERSISTENT_TTL_EXTEND,
+    );
+}
+
+fn extend_allowance_ttl(e: &Env, from: &Address, spender: &Address, expiration_ledger: u32) {
+    let key = (from.clone(), spender.clone());
+    let ttl = if expiration_ledger > e.ledger().sequence() {
+        expiration_ledger - e.ledger().sequence()
+    } else {
+        TEMPORARY_TTL_EXTEND
+    };
+    let threshold = if ttl > TEMPORARY_TTL_THRESHOLD {
+        TEMPORARY_TTL_THRESHOLD
+    } else {
+        0
+    };
+    e.storage().temporary().extend_ttl(&key, threshold, ttl);
+}
+
 fn get_config(e: &Env) -> TokenConfig {
     e.storage()
         .instance()
@@ -74,7 +116,12 @@ fn get_config(e: &Env) -> TokenConfig {
 }
 
 fn read_balance(e: &Env, id: &Address) -> i128 {
-    e.storage().persistent().get(&id.clone()).unwrap_or(0)
+    let key = id.clone();
+    let balance = e.storage().persistent().get(&key).unwrap_or(0);
+    if e.storage().persistent().has(&key) {
+        extend_balance_ttl(e, id);
+    }
+    balance
 }
 
 fn read_total_supply(e: &Env) -> i128 {
@@ -89,27 +136,46 @@ fn write_total_supply(e: &Env, amount: i128) {
 }
 
 fn write_balance(e: &Env, id: &Address, amount: i128) {
-    e.storage().persistent().set(&id.clone(), &amount);
+    let key = id.clone();
+    e.storage().persistent().set(&key, &amount);
+    extend_balance_ttl(e, id);
 }
 
 fn read_allowance(e: &Env, from: &Address, spender: &Address) -> AllowanceData {
     let key = (from.clone(), spender.clone());
-    e.storage()
-        .persistent()
+    let data = e
+        .storage()
+        .temporary()
         .get(&key)
         .unwrap_or(AllowanceData {
             amount: 0,
             expiration_ledger: 0,
-        })
+        });
+    if e.storage().temporary().has(&key) {
+        extend_allowance_ttl(e, from, spender, data.expiration_ledger);
+    }
+    data
 }
 
 fn write_allowance(e: &Env, from: &Address, spender: &Address, data: &AllowanceData) {
     let key = (from.clone(), spender.clone());
-    e.storage().persistent().set(&key, data);
+    e.storage().temporary().set(&key, data);
+    extend_allowance_ttl(e, from, spender, data.expiration_ledger);
 }
 
 fn read_vesting(e: &Env, id: &Address) -> Option<VestingSchedule> {
-    e.storage().persistent().get(&(symbol_short!("VEST"), id.clone()))
+    let key = (symbol_short!("VEST"), id.clone());
+    let schedule = e.storage().persistent().get(&key);
+    if schedule.is_some() {
+        extend_vesting_ttl(e, id);
+    }
+    schedule
+}
+
+fn write_vesting(e: &Env, id: &Address, schedule: &VestingSchedule) {
+    let key = (symbol_short!("VEST"), id.clone());
+    e.storage().persistent().set(&key, schedule);
+    extend_vesting_ttl(e, id);
 }
 
 fn vested_amount(schedule: &VestingSchedule, ledger: u32) -> i128 {
@@ -157,6 +223,7 @@ impl RewardToken {
             fee_recipient,
         };
         e.storage().instance().set(&symbol_short!("CONFIG"), &config);
+        extend_instance_ttl(&e);
         Ok(())
     }
 
@@ -202,6 +269,7 @@ impl RewardToken {
             expiration_ledger,
         };
         write_allowance(&e, &from, &spender, &data);
+        extend_instance_ttl(&e);
         e.events()
             .publish((symbol_short!("approve"), from, spender), amount);
     }
@@ -210,6 +278,8 @@ impl RewardToken {
 
     pub fn transfer(e: Env, from: Address, to: Address, amount: i128) {
         from.require_auth();
+        Self::do_transfer(&e, &from, &to, amount);
+        extend_instance_ttl(&e);
         if let Err(err) = Self::do_transfer(&e, &from, &to, amount) {
             panic_with_error!(&e, err);
         }
@@ -226,6 +296,8 @@ impl RewardToken {
         }
         data.amount -= amount;
         write_allowance(&e, &from, &spender, &data);
+        Self::do_transfer(&e, &from, &to, amount);
+        extend_instance_ttl(&e);
         if let Err(err) = Self::do_transfer(&e, &from, &to, amount) {
             panic_with_error!(&e, err);
         }
@@ -235,6 +307,8 @@ impl RewardToken {
 
     pub fn burn(e: Env, from: Address, amount: i128) {
         from.require_auth();
+        Self::do_burn(&e, &from, amount);
+        extend_instance_ttl(&e);
         if let Err(err) = Self::do_burn(&e, &from, amount) {
             panic_with_error!(&e, err);
         }
@@ -251,6 +325,8 @@ impl RewardToken {
         }
         data.amount -= amount;
         write_allowance(&e, &from, &spender, &data);
+        Self::do_burn(&e, &from, amount);
+        extend_instance_ttl(&e);
         if let Err(err) = Self::do_burn(&e, &from, amount) {
             panic_with_error!(&e, err);
         }
@@ -276,6 +352,8 @@ impl RewardToken {
             return Err(RewardError::InvalidAmount);
         }
         let balance = read_balance(&e, &to);
+        write_balance(&e, &to, balance + amount);
+        extend_instance_ttl(&e);
         let new_balance = balance.checked_add(amount).ok_or(RewardError::Overflow)?;
         let supply = read_total_supply(&e);
         let new_supply = supply.checked_add(amount).ok_or(RewardError::Overflow)?;
@@ -323,6 +401,8 @@ impl RewardToken {
             cliff_ledger,
             end_ledger,
         };
+        write_vesting(&e, &account, &schedule);
+        extend_instance_ttl(&e);
         e.storage()
             .persistent()
             .set(&(symbol_short!("VEST"), account.clone()), &schedule);
@@ -845,5 +925,68 @@ mod test {
             );
         }
         let _ = Val::VOID;
+    }
+
+    #[test]
+    fn balance_survives_ledger_advance_when_touched() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user, _spender) = setup(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        client.mint(&user, &1_000i128);
+
+        // Advance well past the persistent TTL threshold, then touch the entry.
+        e.ledger().with_mut(|l| {
+            l.sequence_number += PERSISTENT_TTL_THRESHOLD + 1;
+        });
+        assert_eq!(client.balance(&user), 1_000i128);
+
+        // After being touched, the entry must survive another long advance.
+        e.ledger().with_mut(|l| {
+            l.sequence_number += PERSISTENT_TTL_THRESHOLD + 1;
+        });
+        assert_eq!(client.balance(&user), 1_000i128);
+    }
+
+    #[test]
+    fn vesting_survives_ledger_advance_when_touched() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user, _spender) = setup(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        let start = e.ledger().sequence();
+        client.set_vesting(&user, &1_000i128, &start, &start, &(start + 1_000));
+
+        e.ledger().with_mut(|l| {
+            l.sequence_number += PERSISTENT_TTL_THRESHOLD + 1;
+        });
+        let vested = client.vested_balance(&user);
+        assert!(vested > 0);
+
+        e.ledger().with_mut(|l| {
+            l.sequence_number += PERSISTENT_TTL_THRESHOLD + 1;
+        });
+        assert!(client.vested_balance(&user) > 0);
+    }
+
+    #[test]
+    fn allowance_survives_until_expiration() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user, spender) = setup(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        client.mint(&user, &1_000i128);
+        let expiration = e.ledger().sequence() + TEMPORARY_TTL_EXTEND;
+        client.approve(&user, &spender, &200i128, &expiration);
+
+        e.ledger().with_mut(|l| {
+            l.sequence_number += TEMPORARY_TTL_THRESHOLD + 1;
+        });
+        assert_eq!(client.allowance(&user, &spender), 200i128);
+
+        e.ledger().with_mut(|l| {
+            l.sequence_number = expiration + 1;
+        });
+        assert_eq!(client.allowance(&user, &spender), 0i128);
     }
 }

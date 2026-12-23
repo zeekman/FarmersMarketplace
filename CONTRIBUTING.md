@@ -37,29 +37,49 @@ stellar --version      # 21.x or 22.x
 
 ## 2. Build
 
+All Soroban contracts live in the `contracts/` Cargo workspace (`contracts/escrow`,
+`contracts/reward-token`, `contracts/carbon-offset`, `contracts/creator-earnings`,
+`contracts/fm-math`, `contracts/test-utils`). The legacy `contract/` tree has been
+removed — always build from `contracts/`.
+
 Build the Soroban escrow contract:
 
 ```bash
+cd contracts/escrow
 stellar contract build
 # or equivalently:
 cargo build --target wasm32-unknown-unknown --release
 ```
 
-The compiled WASM is written to `target/wasm32-unknown-unknown/release/`.
+The compiled WASM is written to `contracts/target/wasm32-unknown-unknown/release/`.
+
+To deploy the escrow contract to a network, use the workspace deploy script:
+
+```bash
+./contracts/scripts/deploy.sh
+```
+
+For local invocations against the deployed contract, use the escrow CLI wrapper:
+
+```bash
+./contracts/escrow/cli.sh --help
+```
 
 ---
 
 ## 3. Tests
 
-Run the full test suite with all features enabled:
+Run the full workspace test suite with all features enabled:
 
 ```bash
+cd contracts
 cargo test --all-features
 ```
 
 Run property / fuzz tests specifically:
 
 ```bash
+cd contracts
 cargo test --all-features -- fuzz
 ```
 
@@ -186,6 +206,7 @@ PRs that fail CI checks will not be merged.
 Configure `main` branch protection to require these checks before merging:
 
 - `Backend Tests` (job in `.github/workflows/ci.yml`), which runs the `node --check` syntax gate over `backend/src`, the restricted ESLint rules (`no-dupe-keys`, `no-redeclare`, `no-unreachable`, `no-dupe-class-members`), the server boot gate (polls `GET /api/v1/health` on an in-memory SQLite DB until 200 within 30 s), and the backend tests.
+- `Contracts (fmt, clippy, test, wasm)` (the consolidated `contracts-workspace` matrix entry), which runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, the release WASM build and the escrow error-code / WASM-hash checks across the `contracts/` workspace.
 - `Contracts (fmt, clippy, test, wasm)` (all four matrix entries: `contracts-workspace`, `contract-escrow`, `contract-reward-token`, `contract-carbon-offset`), which runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test`, the release WASM build and the escrow error-code / WASM-hash checks. Both lint gates must pass before a PR can merge.
 
 ---
