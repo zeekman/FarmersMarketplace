@@ -158,3 +158,39 @@ CREATE TABLE IF NOT EXISTS stock_alerts (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(user_id, product_id)
 );
+
+CREATE TABLE IF NOT EXISTS disputes (
+  id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id                  INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  raised_by                 INTEGER NOT NULL REFERENCES users(id),
+  reason                    TEXT NOT NULL,
+  status                    TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','farmer_responded','escalated','resolved')),
+  farmer_response_due_at    DATETIME,
+  admin_resolution_due_at   DATETIME,
+  escalated_at              DATETIME,
+  buyer_bps                 INTEGER,
+  resolution_tx_hash        TEXT,
+  resolved_by               INTEGER REFERENCES users(id),
+  resolved_at               DATETIME,
+  created_at                DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS dispute_evidence (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  dispute_id  INTEGER NOT NULL REFERENCES disputes(id) ON DELETE CASCADE,
+  uploaded_by INTEGER NOT NULL REFERENCES users(id),
+  file_url    TEXT NOT NULL,
+  file_hash   TEXT NOT NULL,
+  tx_hash     TEXT,
+  created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS dispute_audit_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  dispute_id  INTEGER NOT NULL REFERENCES disputes(id) ON DELETE CASCADE,
+  admin_id    INTEGER NOT NULL REFERENCES users(id),
+  action      TEXT NOT NULL,
+  buyer_bps   INTEGER,
+  tx_hash     TEXT,
+  created_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+);
