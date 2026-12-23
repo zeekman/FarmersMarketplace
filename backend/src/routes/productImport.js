@@ -32,6 +32,7 @@ const { parse } = require('csv-parse');
 const db = require('../db/schema');
 const auth = require('../middleware/auth');
 const { err } = require('../middleware/error');
+const { bulkImportLimit, isDryRun } = require('../middleware/userRateLimits');
 const {
   insertProduct,
   fireBatchPostCreateEffects,
@@ -288,12 +289,13 @@ router.get('/template', (_req, res) => {
  *   - mode=default|all_or_nothing       default: default
  *   - delimiter=;             CSV column separator (default: ,)
  */
-router.post('/', auth, upload.single('file'), async (req, res) => {
+// Limited before multer so a rejected upload is never buffered.
+router.post('/', auth, bulkImportLimit, upload.single('file'), async (req, res) => {
   if (req.user.role !== 'farmer') {
     return err(res, 403, 'Only farmers can import products', 'forbidden');
   }
 
-  const dryRun = req.query.dry_run === 'true' || req.query.dry_run === '1';
+  const dryRun = isDryRun(req);
   const onDuplicate = ['skip', 'update', 'create'].includes(req.query.on_duplicate)
     ? req.query.on_duplicate
     : 'skip';

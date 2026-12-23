@@ -882,6 +882,7 @@ impl RewardToken {
 mod test {
     use super::*;
     use soroban_sdk::testutils::Address as _;
+    use test_utils::{advance_ledgers, create_sac_token, fund, setup_env};
 
     fn setup_token(env: &Env) -> (RewardTokenClient, Address, Address) {
         let contract_id = env.register(RewardToken, ());
@@ -894,7 +895,7 @@ mod test {
 
     #[test]
     fn test_initialize_and_mint() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let user = Address::generate(&env);
         assert_eq!(client.name(), String::from_str(&env, "Farmers Reward"));
@@ -907,7 +908,7 @@ mod test {
 
     #[test]
     fn test_vesting_index_aggregates_same_ledger_and_prunes_unlocked_entries() {
-        let env = Env::default();
+        let env = setup_env();
         let contract_id = env.register(RewardToken, ());
         let client = RewardTokenClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
@@ -921,7 +922,7 @@ mod test {
             &String::from_str(&env, "FRT"),
             &0,
         );
-        env.ledger().set_sequence_number(10);
+        advance_ledgers(&env, 10);
         env.mock_auths(&[&admin, &minter]);
         client.set_vesting_period(&5);
         client.set_reward_rate(&10_000);
@@ -930,7 +931,7 @@ mod test {
         client.mint_for_order(&user, &100);
         assert_eq!(client.vested_balance(&user), 100);
 
-        env.ledger().set_sequence_number(15);
+        advance_ledgers(&env, 5);
         assert_eq!(client.vested_balance(&user), 250);
         let index_exists = env.as_contract(&contract_id, || {
             env.storage()
@@ -942,7 +943,7 @@ mod test {
 
     #[test]
     fn test_transfer_no_fee() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let user1 = Address::generate(&env);
         let user2 = Address::generate(&env);
@@ -956,7 +957,7 @@ mod test {
 
     #[test]
     fn test_total_supply_mint_and_burn() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let user = Address::generate(&env);
         assert_eq!(client.total_supply(), 0);
@@ -970,7 +971,7 @@ mod test {
 
     #[test]
     fn balance_writes_extend_persistent_ttl() {
-        let env = Env::default();
+        let env = setup_env();
         let contract_id = env.register(RewardToken, ());
         let client = RewardTokenClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
@@ -997,7 +998,7 @@ mod test {
 
     #[test]
     fn redeem_over_a_hypothetical_order_cap_only_burns_unverified_tokens() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let buyer = Address::generate(&env);
         env.mock_auths(&[&minter, &buyer]);
@@ -1008,7 +1009,7 @@ mod test {
 
     #[test]
     fn redemption_can_be_reissued_once_for_the_exact_burned_amount() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let buyer = Address::generate(&env);
         env.mock_auths(&[&minter, &buyer, &admin]);
@@ -1025,7 +1026,7 @@ mod test {
     #[test]
     #[should_panic(expected = "order already redeemed by buyer")]
     fn buyer_cannot_redeem_same_order_twice() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let buyer = Address::generate(&env);
         env.mock_auths(&[&minter, &buyer]);
@@ -1038,7 +1039,7 @@ mod test {
     #[test]
     #[should_panic(expected = "redemption not found")]
     fn cannot_reissue_unredeemed_order() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, _minter) = setup_token(&env);
         let buyer = Address::generate(&env);
         env.mock_auths(&[&admin]);
@@ -1049,7 +1050,7 @@ mod test {
     #[test]
     #[should_panic(expected = "reissue amount must match redeemed amount")]
     fn cannot_reissue_more_than_was_redeemed() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let buyer = Address::generate(&env);
         env.mock_auths(&[&minter, &buyer, &admin]);
@@ -1062,7 +1063,7 @@ mod test {
     #[test]
     #[should_panic(expected = "redemption already reissued")]
     fn cannot_reissue_same_redemption_twice() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let buyer = Address::generate(&env);
         env.mock_auths(&[&minter, &buyer, &admin]);
@@ -1076,7 +1077,7 @@ mod test {
     #[test]
     #[should_panic(expected = "insufficient balance to burn")]
     fn test_burn_more_than_balance_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let user = Address::generate(&env);
         env.mock_auths(&[&minter, &user]);
@@ -1088,14 +1089,14 @@ mod test {
 
     #[test]
     fn test_transfer_fee_defaults_to_zero() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, _minter) = setup_token(&env);
         assert_eq!(client.transfer_fee_bps(), 0);
     }
 
     #[test]
     fn test_set_transfer_fee_by_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, _minter) = setup_token(&env);
         env.mock_auths(&[&admin]);
         client.set_transfer_fee(&100);
@@ -1105,7 +1106,7 @@ mod test {
     #[test]
     #[should_panic(expected = "fee_bps must be < 10000")]
     fn test_set_transfer_fee_above_max_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, _minter) = setup_token(&env);
         env.mock_auths(&[&admin]);
         client.set_transfer_fee(&10_001);
@@ -1114,7 +1115,7 @@ mod test {
     #[test]
     #[should_panic(expected = "fee_bps must be < 10000")]
     fn test_set_transfer_fee_at_full_burn_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, _minter) = setup_token(&env);
         env.mock_auths(&[&admin]);
         client.set_transfer_fee(&10_000);
@@ -1122,7 +1123,7 @@ mod test {
 
     #[test]
     fn test_transfer_fee_below_full_burn_is_allowed() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, _minter) = setup_token(&env);
         env.mock_auths(&[&admin]);
         client.set_transfer_fee(&9_999);
@@ -1131,7 +1132,7 @@ mod test {
 
     #[test]
     fn test_transfer_with_fee_burns_correct_amount() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let sender = Address::generate(&env);
         let recipient = Address::generate(&env);
@@ -1147,7 +1148,7 @@ mod test {
 
     #[test]
     fn test_transfer_with_zero_fee_no_burn() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let sender = Address::generate(&env);
         let recipient = Address::generate(&env);
@@ -1161,7 +1162,7 @@ mod test {
 
     #[test]
     fn test_transfer_from_with_fee_burns_correct_amount() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
@@ -1182,7 +1183,7 @@ mod test {
 
     #[test]
     fn test_burn_from_with_valid_allowance() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
@@ -1198,7 +1199,7 @@ mod test {
     #[test]
     #[should_panic(expected = "insufficient allowance")]
     fn test_burn_from_exceeding_allowance_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
@@ -1211,7 +1212,7 @@ mod test {
     #[test]
     #[should_panic(expected = "insufficient balance to burn")]
     fn test_burn_from_insufficient_balance_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
@@ -1224,14 +1225,14 @@ mod test {
     #[test]
     #[should_panic(expected = "allowance expired")]
     fn test_burn_from_expired_allowance_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
         env.mock_auths(&[&minter, &owner, &spender]);
         client.mint(&owner, &1000);
         client.approve(&owner, &spender, &500, &0);
-        env.ledger().set_sequence_number(1);
+        advance_ledgers(&env, 1);
         client.burn_from(&spender, &owner, &100);
     }
 
@@ -1239,7 +1240,7 @@ mod test {
 
     #[test]
     fn test_two_step_admin_transfer() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let new_admin = Address::generate(&env);
         env.mock_auths(&[&admin, &new_admin, &minter]);
@@ -1254,7 +1255,7 @@ mod test {
 
     #[test]
     fn test_approve_and_allowance() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, _minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
@@ -1266,7 +1267,7 @@ mod test {
 
     #[test]
     fn test_transfer_from_within_allowance() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
@@ -1283,7 +1284,7 @@ mod test {
     #[test]
     #[should_panic(expected = "insufficient allowance")]
     fn test_transfer_from_exceeding_allowance_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
@@ -1297,7 +1298,7 @@ mod test {
     #[test]
     #[should_panic(expected = "allowance expired")]
     fn test_transfer_from_expired_allowance_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, minter) = setup_token(&env);
         let owner = Address::generate(&env);
         let spender = Address::generate(&env);
@@ -1305,7 +1306,7 @@ mod test {
         env.mock_auths(&[&minter, &owner, &spender]);
         client.mint(&owner, &1000);
         client.approve(&owner, &spender, &500, &0);
-        env.ledger().set_sequence_number(1);
+        advance_ledgers(&env, 1);
         client.transfer_from(&spender, &owner, &recipient, &100);
     }
 
@@ -1315,7 +1316,7 @@ mod test {
 
     #[test]
     fn test_update_metadata_changes_name_and_symbol() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, _minter) = setup_token(&env);
 
         env.mock_auths(&[&admin]);
@@ -1331,7 +1332,7 @@ mod test {
     #[test]
     #[should_panic]
     fn test_update_metadata_requires_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin) = setup_token(&env);
         // No mock_all_auths — auth will fail for non-admin.
         client.update_metadata(
@@ -1345,7 +1346,7 @@ mod test {
     // after the contract is re-registered (simulating an upgrade).
     #[test]
     fn test_balance_retrievable_after_upgrade_simulation() {
-        let env = Env::default();
+        let env = setup_env();
         let contract_id = env.register(RewardToken, ());
         let client = RewardTokenClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
@@ -1376,14 +1377,14 @@ mod test {
 
     #[test]
     fn test_reward_rate_bps_defaults_to_zero() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin) = setup_token(&env);
         assert_eq!(client.reward_rate_bps(), 0);
     }
 
     #[test]
     fn test_burn_reward_caps_at_available_balance() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let user = Address::generate(&env);
         env.mock_auths(&[&minter, &admin]);
@@ -1396,7 +1397,7 @@ mod test {
 
     #[test]
     fn test_set_reward_rate_by_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin) = setup_token(&env);
         env.mock_all_auths();
         client.set_reward_rate(&500); // 5%
@@ -1405,7 +1406,7 @@ mod test {
 
     #[test]
     fn test_mint_for_order_rate_calculation() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let user = Address::generate(&env);
         env.mock_auths(&[&admin]);
@@ -1419,7 +1420,7 @@ mod test {
 
     #[test]
     fn test_mint_for_order_obeys_vesting() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let user = Address::generate(&env);
         env.mock_auths(&[&admin]);
@@ -1436,7 +1437,7 @@ mod test {
     #[test]
     #[should_panic]
     fn test_mint_for_order_requires_minter_not_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, _minter) = setup_token(&env);
         let user = Address::generate(&env);
         env.mock_auths(&[&admin]);
@@ -1446,7 +1447,7 @@ mod test {
 
     #[test]
     fn test_mint_for_order_zero_rate_is_noop() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin) = setup_token(&env);
         let user = Address::generate(&env);
         env.mock_all_auths();
@@ -1459,7 +1460,7 @@ mod test {
     #[test]
     #[should_panic(expected = "MaxSupplyExceeded")]
     fn test_mint_for_order_exceeds_max_supply_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let contract_id = env.register(RewardToken, ());
         let client = RewardTokenClient::new(&env, &contract_id);
         let admin = Address::generate(&env);
@@ -1483,7 +1484,7 @@ mod test {
     #[test]
     #[should_panic]
     fn test_set_reward_rate_requires_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin) = setup_token(&env);
         // No mock_all_auths — auth will fail for non-admin
         client.set_reward_rate(&100);
@@ -1494,7 +1495,7 @@ mod test {
     #[test]
     #[should_panic(expected = "unauthorized: only minter can mint")]
     fn test_unauthorized_mint_panics() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, _minter) = setup_token(&env);
         let user = Address::generate(&env);
         let unauthorized = Address::generate(&env);
@@ -1504,7 +1505,7 @@ mod test {
 
     #[test]
     fn test_set_minter_by_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let new_minter = Address::generate(&env);
         env.mock_auths(&[&admin]);
@@ -1519,7 +1520,7 @@ mod test {
     #[test]
     #[should_panic]
     fn test_set_minter_requires_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, _minter) = setup_token(&env);
         let new_minter = Address::generate(&env);
         let unauthorized = Address::generate(&env);
@@ -1529,7 +1530,7 @@ mod test {
 
     #[test]
     fn test_set_max_supply_by_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         env.mock_auths(&[&admin]);
         client.set_max_supply(&1_000_000);
@@ -1544,7 +1545,7 @@ mod test {
     #[test]
     #[should_panic(expected = "max_supply cannot be less than total_supply")]
     fn test_set_max_supply_cannot_fall_below_current_supply() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let user = Address::generate(&env);
         env.mock_auths(&[&minter]);
@@ -1556,7 +1557,7 @@ mod test {
     #[test]
     #[should_panic]
     fn test_set_max_supply_requires_admin() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, _admin, _minter) = setup_token(&env);
         let unauthorized = Address::generate(&env);
         env.mock_auths(&[&unauthorized]); // Not admin
@@ -1565,7 +1566,7 @@ mod test {
 
     #[test]
     fn test_admin_transfer_maintains_minter_access() {
-        let env = Env::default();
+        let env = setup_env();
         let (client, admin, minter) = setup_token(&env);
         let new_admin = Address::generate(&env);
         
@@ -1584,5 +1585,17 @@ mod test {
         let user2 = Address::generate(&env);
         client.mint(&user2, &200);
         assert_eq!(client.balance(&user2), 200);
+    }
+
+    // ── shared test-utils helpers ─────────────────────────────────────────────
+
+    #[test]
+    fn test_shared_sac_token_creation_and_funding() {
+        let env = setup_env();
+        let admin = Address::generate(&env);
+        let token = create_sac_token(&env, &admin);
+        let user = Address::generate(&env);
+        fund(&env, &token, &user, &1_000);
+        assert_eq!(token.balance(&user), 1_000);
     }
 }

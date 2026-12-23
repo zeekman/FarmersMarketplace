@@ -11,6 +11,10 @@
  *
  * Applied migrations are tracked in a `migrations` table.
  * Running migrate twice is safe — already-applied migrations are skipped.
+ *
+ * Environment overrides (used by restore verification):
+ *   DATABASE_URL   — Postgres connection string (enables Postgres mode)
+ *   SQLITE_PATH    — path to the SQLite database file (defaults to market.db)
  */
 
 require('dotenv').config({ path: require('path').join(__dirname, '.env') });
@@ -21,6 +25,7 @@ const { runMigrations, ensureMigrationsTable, getApplied } = require('./src/db/m
 
 const MIGRATIONS_DIR = path.join(__dirname, 'migrations');
 const USE_POSTGRES = !!process.env.DATABASE_URL;
+const SQLITE_PATH = process.env.SQLITE_PATH || path.join(__dirname, 'market.db');
 
 async function getAdapter() {
   if (USE_POSTGRES) {
@@ -41,7 +46,7 @@ async function getAdapter() {
     };
   } else {
     const Database = require('better-sqlite3');
-    const db = new Database(path.join(__dirname, 'market.db'));
+    const db = new Database(SQLITE_PATH);
     return {
       async query(sql, params = []) {
         if (/^\s*(SELECT|WITH)/i.test(sql)) {

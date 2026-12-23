@@ -4,6 +4,7 @@ const config = require('../config');
 const logger = require('../logger');
 const contractClient = require('../utils/stellar-contracts');
 const { sendPushToUser } = require('../utils/pushNotifications');
+const { broadcastOrderUpdate } = require('../utils/orderUpdates');
 
 const DEFAULT_BATCH_SIZE = 20;
 const MAX_BATCH_SIZE = 100;
@@ -125,6 +126,7 @@ async function runTimeoutRefunds({
       );
       if (update.rowCount !== 0) {
         refunded += 1;
+        broadcastOrderUpdate(order.buyer_id, order.id, 'refunded');
         log.info('[timeoutRefunds] Timeout refund confirmed', { orderId: order.id, txHash });
         await notifyParties(notifier, order, txHash, log);
       }

@@ -22,6 +22,8 @@ module.exports = {
       script: 'src/index.js',
       cwd: './backend',
 
+      // With more than one instance, also set REALTIME_BACKEND=redis or pg so SSE
+      // updates reach clients connected to other instances (docs/deployment.md).
       instances: 1,          // Set to 'max' to use all CPU cores (cluster mode)
       exec_mode: 'fork',     // Switch to 'cluster' when instances > 1
 

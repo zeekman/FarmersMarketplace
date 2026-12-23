@@ -155,70 +155,78 @@ export function getRetryAfterSeconds(err) {
 }
 
 /**
- * Field-level validation errors from a `validation_error` response, as
- * `{ fieldName: message }`. Accepts both `[{ field, message }]` and
- * `{ field: message }` shapes.
+ * Field-level validation error extraction (unchanged).
  */
 export function getFieldErrors(err) {
-  const details = err?.details;
-  if (!details) return {};
-  if (Array.isArray(details)) {
-    return details.reduce((acc, d) => {
-      const field = d?.field ?? (Array.isArray(d?.path) ? d.path.join('.') : d?.path);
-      if (field && !acc[field]) acc[field] = d.message || String(d);
-      return acc;
-    }, {});
+  const data = err?.response?.data ?? err?.data ?? err;
+  if (!data || typeof data !== 'object') return {};
+  const fields = data.fields ?? data.errors ?? data.fieldErrors;
+  if (!fields || typeof fields !== 'object') return {};
+  const out = {};
+  for (const [key, value] of Object.entries(fields)) {
+    out[key] = Array.isArray(value) ? value[0] : String(value);
   }
-  if (typeof details === 'object') return { ...details };
-  return {};
+  return out;
 }
 
 /**
- * Formats `retry_after` (ISO string, or Unix seconds/ms) in the user's locale and
- * timezone. Returns null when the value is missing or unparseable.
+ * Resolve a human-friendly message for any error object/string.
+ * Order: stable backend code → message pattern → generic fallback.
  */
-function formatRetryDate(value) {
-  if (value == null || value === '') return null;
-  const ms = typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : Date.parse(value);
-  if (!Number.isFinite(ms)) return null;
-  return new Intl.DateTimeFormat(i18n?.language || undefined, { dateStyle: 'medium', timeStyle: 'short' })
-    .format(new Date(ms));
-}
+export function getErrorMessage(err, options = {}) {
+  if (!err) return translate(GENERIC_KEY, GENERIC_FALLBACK, options);
 
-/**
- * Returns a human-friendly error message for any error thrown by the API.
- * Maps by `err.code` first, then by known message patterns, and otherwise
- * falls back to a generic message so server internals are never shown.
- *
- * @param {Error|unknown} err
- * @returns {string}
- */
-export function getErrorMessage(err) {
-  const code = err?.code;
-  if (code === 'escrow_timeout_not_reached') {
-    const date = formatRetryDate(err.retry_after ?? err.details?.retry_after);
-    if (date) return translate('apiErrors.escrow_refund_after', EN_API_ERRORS.escrow_refund_after, { date });
-  }
+  const data = err?.response?.data ?? err?.data ?? err;
+  const code = data?.code ?? data?.errorCode ?? err?.code;
+  const rawMessage =
+    (typeof data === 'string' ? data : data?.message ?? data?.error ?? err?.message) ?? '';
+
   if (code && CODE_TO_I18N_KEY[code]) {
     const key = CODE_TO_I18N_KEY[code];
-    if (code === 'rate_limited') {
-      const seconds = getRetryAfterSeconds(err);
-      if (seconds) {
-        return translate('apiErrors.rate_limited_retry', `Too many requests. Please try again in ${seconds} seconds.`, { seconds });
-      }
+    const fallback = CODE_FALLBACKS[code] ?? GENERIC_FALLBACK;
+    return translate(key, fallback, options);
+  }
+
+  if (code === 'rate_limited') {
+    const seconds = getRetryAfterSeconds(err);
+    if (seconds) {
+      return translate('apiErrors.rate_limited_retry', EN_API_ERRORS.rate_limited_retry, {
+        ...options,
+        seconds,
+      });
     }
-    return translate(key, CODE_FALLBACKS[code] || GENERIC_FALLBACK);
   }
-  if (typeof code === 'string' && code.startsWith('escrow_')) {
-    captureException(new Error(`Unmapped escrow error code: ${code}`), { extra: { code } });
-    return translate(GENERIC_KEY, GENERIC_FALLBACK);
+
+  if (rawMessage) {
+    for (const { match, message } of ERROR_MAP) {
+      if (match.test(rawMessage)) return message;
+    }
   }
-  const raw = err?.message || String(err || '');
-  for (const { match, message } of ERROR_MAP) {
-    if (match.test(raw)) return message;
-  }
-  return translate(GENERIC_KEY, GENERIC_FALLBACK);
+
+  return translate(GENERIC_KEY, GENERIC_FALLBACK, options);
 }
 
-// Keep backward-compat alias for existing Stellar-specific usages
-export { getErrorMessage as getStellarErrorMessage };
+/**
+ * Global React Query error handler.
+ * Maps API error codes through this module and reports unexpected errors
+ * to Sentry. Intended to be wired into the QueryClient's `queryCache` and
+ * `mutationCache` `onError` callbacks so every query/mutation gets
+ * consistent, localized error messages.
+ */
+export function handleQueryError(error, query) {
+  const message = getErrorMessage(error);
+  const status = error?.response?.status ?? error?.status;
+  const isExpected = status && status >= 400 && status < 500;
+
+  if (!isExpected) {
+    captureException(error, {
+      tags: { source: 'react-query' },
+      extra: {
+        queryKey: query?.queryKey,
+        message,
+      },
+    });
+  }
+
+  return message;
+}

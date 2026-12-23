@@ -3,7 +3,7 @@
  *
  * This router is mounted at /products *before* routes/products.js, because
  * that router's `GET /:id` and `PATCH /:id` would otherwise swallow
- * /products/categories, /products/search and /products/bulk-price.
+ * /products/categories and /products/bulk-price.
  */
 
 const router = require('express').Router();
@@ -16,32 +16,10 @@ const { err } = require('../middleware/error');
 const { rewriteImageUrl } = require('../utils/cdn');
 const categoriesRouter = require('./categories');
 
-const SEARCH_LIMIT = 20;
-
 // GET /api/products/categories — same payload as GET /api/categories
 router.get('/categories', (req, res, next) => {
   req.url = '/';
   categoriesRouter(req, res, next);
-});
-
-// GET /api/products/search?q= — quick name/description search for pickers
-router.get('/search', async (req, res) => {
-  const q = String(req.query.q || '').trim();
-  if (!q) return res.json({ success: true, data: [] });
-
-  const like = db.isPostgres ? 'ILIKE' : 'LIKE';
-  const { rows } = await db.query(
-    `SELECT p.id, p.name, p.price, p.unit, p.quantity, p.image_url, u.name AS farmer_name
-     FROM products p JOIN users u ON p.farmer_id = u.id
-     WHERE p.name ${like} $1 OR p.description ${like} $2
-     ORDER BY p.name ASC
-     LIMIT $3`,
-    [`%${q}%`, `%${q}%`, SEARCH_LIMIT]
-  );
-  res.json({
-    success: true,
-    data: rows.map((p) => ({ ...p, image_url: rewriteImageUrl(p.image_url) })),
-  });
 });
 
 // POST /api/products/upload-image — single image upload (multipart field "image")

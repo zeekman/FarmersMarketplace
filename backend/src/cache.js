@@ -126,6 +126,11 @@ async function invalidateAuthStatus(userId) {
   await del(`auth:status:${userId}`);
 }
 
+async function close() {
+  if (!client) return;
+  try { await client.quit(); } catch { client.disconnect(); }
+}
+
 module.exports = {
   get,
   set,
@@ -137,10 +142,5 @@ module.exports = {
   releaseLock,
   isReady,
   client,
+  close,
 };
-async function close() {
-  if (!client) return;
-  try { await client.quit(); } catch { client.disconnect(); }
-}
-
-module.exports = { get, set, del, delByPattern, invalidateProducts, invalidateAuthStatus, close };
