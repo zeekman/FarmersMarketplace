@@ -17,6 +17,7 @@
     "import/no-duplicates": ["error"],
     "react-refresh/only-export-components": ["warn", { "allowConstantExport": true }],
     "jsx-a11y/alt-text": "error",
+    "react/no-danger": "error",
     "import/no-unused-modules": ["error", { "unusedExports": true }],
     "i18next/no-literal-string": [
       "warn",
@@ -79,6 +80,12 @@
       "files": ["src/utils/safeStorage.js", "src/utils/marketplaceSnapshot.js"],
       "rules": {
         "no-restricted-globals": "off"
+      }
+    },
+    {
+      "files": ["src/components/SafeHtml.jsx"],
+      "rules": {
+        "react/no-danger": "off"
       }
     }
   ],
