@@ -22,6 +22,7 @@ const { createPerIpRateLimiter } = require('../middleware/rateLimitPerUser');
 const { csrfTokenHandler, generateCsrfToken } = require('../middleware/csrf');
 const { encrypt } = require('../utils/crypto');
 const { issueVerificationToken } = require('../services/emailVerificationService');
+const { sendVerificationEmail, sendAllSessionsRevokedEmail } = require('../services/emailService');
 const { sendVerificationEmail, sendTwoFactorDisabledEmail } = require('../services/emailService');
 const { verifySecondFactor } = require('../utils/twoFactor');
 const { writeAuditLog } = require('../utils/auditLog');
