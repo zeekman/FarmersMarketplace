@@ -1,6 +1,7 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { useModalA11y } from '../hooks/useModalA11y';
+import TestnetDisclaimer from './TestnetDisclaimer';
 
 // Stellar base fee: 100 stroops per operation; a checkout is a single operation.
 export const NETWORK_FEE_XLM = 0.00001;
@@ -8,6 +9,8 @@ export const NETWORK_FEE_XLM = 0.00001;
 // plus 0.5 XLM per subentry (trustline, offer, …).
 export const BASE_RESERVE_XLM = 1;
 export const SUBENTRY_RESERVE_XLM = 0.5;
+// Path-payment quotes are valid for 30 seconds before we re-quote.
+export const QUOTE_TTL_SECONDS = 30;
 
 const xlm = (n) => `${Number(n).toFixed(7).replace(/0+$/, '').replace(/\.$/, '')} XLM`;
 
@@ -21,15 +24,26 @@ const xlm = (n) => `${Number(n).toFixed(7).replace(/0+$/, '').replace(/\.$/, '')
  *                  couponCode, bundleDiscount, shipping, total }
  *   escrow     – boolean, order is held in escrow
  *   payingWith – optional label (e.g. "Freighter GABC…") for the paying account
+ *   payAsset   – optional non-XLM asset code the buyer pays with (path payment)
+ *   testnet    – boolean, show the testnet disclaimer banner
  *   blockedReason – non-empty disables Confirm & Pay with that explanation
  *   submitting, onConfirm, onCancel
  */
-export default function CheckoutReviewModal({ lines, escrow, payingWith, blockedReason, submitting, onConfirm, onCancel }) {
+export default function CheckoutReviewModal({ lines, escrow, payingWith, payAsset, testnet, blockedReason, submitting, onConfirm, onCancel }) {
   const titleId = useId();
   const dialogRef = useModalA11y(true, onCancel);
   const [rate, setRate] = useState(null); // { usd, fetchedAt }
   const [balance, setBalance] = useState(null); // { balance, subentries }
   const [autoReleaseDays, setAutoReleaseDays] = useState(null);
+  const [feePreview, setFeePreview] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(true);
+  const [previewError, setPreviewError] = useState(null);
+  const [pathEstimate, setPathEstimate] = useState(null);
+  const [quoteSeconds, setQuoteSeconds] = useState(QUOTE_TTL_SECONDS);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const quoteRequestRef = useRef(0);
+
+  const isNonXlm = Boolean(payAsset && String(payAsset).toUpperCase() !== 'XLM');
 
   useEffect(() => {
     let cancelled = false;
@@ -39,20 +53,82 @@ export default function CheckoutReviewModal({ lines, escrow, payingWith, blocked
     api.getWallet()
       .then((w) => !cancelled && setBalance({ balance: Number(w.balance ?? w.data?.balance ?? 0), subentries: Number(w.subentry_count ?? w.data?.subentry_count ?? 0) }))
       .catch(() => {});
-    if (escrow) {
-      api.getFeePreview(lines.total)
-        .then((r) => !cancelled && setAutoReleaseDays(r.auto_release_days ?? null))
-        .catch(() => {});
-    }
     return () => { cancelled = true; };
-  }, [escrow, lines.total]);
+  }, []);
 
-  const grandTotal = Number(lines.total) + Number(lines.shipping || 0) + NETWORK_FEE_XLM;
+  useEffect(() => {
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    api.getFeePreview(lines.total)
+      .then((r) => {
+        if (cancelled) return;
+        setFeePreview(r || null);
+        setAutoReleaseDays(r?.auto_release_days ?? null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPreviewError(err?.message || 'Could not load fee preview');
+      })
+      .finally(() => { if (!cancelled) setPreviewLoading(false); });
+    return () => { cancelled = true; };
+  }, [lines.total]);
+
+  const fetchPathEstimate = useCallback(() => {
+    if (!isNonXlm) return;
+    const requestId = ++quoteRequestRef.current;
+    setQuoteLoading(true);
+    api.getPathEstimate({ amount: lines.total, asset: payAsset })
+      .then((r) => {
+        if (requestId !== quoteRequestRef.current) return;
+        setPathEstimate(r || null);
+        setQuoteSeconds(QUOTE_TTL_SECONDS);
+      })
+      .catch(() => {
+        if (requestId !== quoteRequestRef.current) return;
+        setPathEstimate(null);
+      })
+      .finally(() => { if (requestId === quoteRequestRef.current) setQuoteLoading(false); });
+  }, [isNonXlm, lines.total, payAsset]);
+
+  useEffect(() => {
+    if (!isNonXlm) {
+      setPathEstimate(null);
+      return undefined;
+    }
+    fetchPathEstimate();
+    return undefined;
+  }, [isNonXlm, fetchPathEstimate]);
+
+  useEffect(() => {
+    if (!isNonXlm || !pathEstimate) return undefined;
+    const timer = setInterval(() => {
+      setQuoteSeconds((s) => {
+        if (s <= 1) {
+          fetchPathEstimate();
+          return QUOTE_TTL_SECONDS;
+        }
+        return s - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isNonXlm, pathEstimate, fetchPathEstimate]);
+
+  const preview = feePreview || {};
+  const subtotal = Number(preview.subtotal ?? lines.subtotal ?? 0);
+  const tierDiscount = Number(preview.tier_discount ?? preview.bundle_discount ?? lines.bundleDiscount ?? 0);
+  const couponDiscount = Number(preview.coupon_discount ?? lines.couponDiscount ?? 0);
+  const platformFee = Number(preview.platform_fee ?? 0);
+  const networkFee = Number(preview.network_fee ?? NETWORK_FEE_XLM);
+  const shipping = Number(preview.shipping ?? lines.shipping ?? 0);
+  const grandTotal = Number(preview.total ?? (subtotal - tierDiscount - couponDiscount + platformFee + networkFee + shipping));
+
   const minReserve = balance ? BASE_RESERVE_XLM + balance.subentries * SUBENTRY_RESERVE_XLM : null;
   const remaining = balance ? balance.balance - grandTotal : null;
   const belowReserve = balance && !payingWith && remaining < minReserve;
   const autoReleaseDate = autoReleaseDays != null ? new Date(Date.now() + autoReleaseDays * 86_400_000) : null;
-  const disabled = submitting || Boolean(blockedReason);
+  const quoteStale = isNonXlm && (!pathEstimate || quoteSeconds <= 0);
+  const disabled = submitting || Boolean(blockedReason) || previewLoading || Boolean(previewError) || quoteStale || quoteLoading;
 
   const row = (label, value, opts = {}) => (
     <tr key={label}>
@@ -68,18 +144,28 @@ export default function CheckoutReviewModal({ lines, escrow, payingWith, blocked
         style={{ background: '#fff', borderRadius: 12, padding: 24, maxWidth: 440, width: '100%', maxHeight: '90vh', overflowY: 'auto', boxShadow: '0 4px 24px rgba(0,0,0,0.2)' }}>
         <h2 id={titleId} style={{ fontSize: 17, margin: '0 0 12px', color: '#222' }}>Review your order</h2>
 
+        {testnet && <TestnetDisclaimer />}
+
+        {previewLoading && (
+          <div data-testid="fee-preview-loading" style={{ fontSize: 13, color: '#888', marginBottom: 8 }}>Loading fee breakdown…</div>
+        )}
+        {previewError && (
+          <div role="alert" style={{ background: '#fff3cd', color: '#7a5800', borderRadius: 8, padding: '8px 12px', fontSize: 13, marginBottom: 8 }}>
+            {previewError}
+          </div>
+        )}
+
         <table style={{ width: '100%', fontSize: 14, borderCollapse: 'collapse' }} aria-label="Price breakdown">
           <tbody>
             {row('Unit price', `${xlm(lines.unitPrice)} / ${lines.unit || 'unit'}`)}
             {lines.tierPrice != null && lines.tierPrice !== lines.unitPrice && row('Quantity tier price', `${xlm(lines.tierPrice)} / ${lines.unit || 'unit'}`)}
             {row('Quantity', String(lines.quantity))}
-            {row('Subtotal', xlm(lines.subtotal))}
-            {lines.couponDiscount > 0 && row(`Coupon ${lines.couponCode || ''}`.trim(), `−${xlm(lines.couponDiscount)}`, { color: '#2d6a4f' })}
-            {lines.bundleDiscount > 0
-              ? row('Bundle discount', `−${xlm(lines.bundleDiscount)}`, { color: '#2d6a4f' })
-              : row('Bundle discount', 'applied at payment if eligible', { muted: true })}
-            {row('Shipping', lines.shipping > 0 ? xlm(lines.shipping) : 'Free')}
-            {row('Stellar network fee', xlm(NETWORK_FEE_XLM))}
+            {row('Subtotal', xlm(subtotal))}
+            {tierDiscount > 0 && row('Tier / bundle discount', `−${xlm(tierDiscount)}`, { color: '#2d6a4f' })}
+            {couponDiscount > 0 && row(`Coupon ${lines.couponCode || ''}`.trim(), `−${xlm(couponDiscount)}`, { color: '#2d6a4f' })}
+            {row('Platform fee', xlm(platformFee))}
+            {row('Stellar network fee', xlm(networkFee))}
+            {row('Shipping', shipping > 0 ? xlm(shipping) : 'Free')}
             <tr><td colSpan={2} style={{ borderTop: '1px solid #eee', paddingTop: 4 }} /></tr>
             {row('Total', xlm(grandTotal), { bold: true })}
             {rate && row('≈ USD', `$${(grandTotal * rate.usd).toFixed(2)}`, { muted: true })}
@@ -88,6 +174,24 @@ export default function CheckoutReviewModal({ lines, escrow, payingWith, blocked
         {rate && (
           <div style={{ fontSize: 11, color: '#888', textAlign: 'right' }}>
             Rate 1 XLM = ${rate.usd.toFixed(4)} as of {new Date(rate.fetchedAt).toLocaleString()}
+          </div>
+        )}
+
+        {isNonXlm && (
+          <div data-testid="path-payment-quote" style={{ marginTop: 12, fontSize: 13, color: '#444' }}>
+            {quoteLoading && !pathEstimate ? (
+              <div>Fetching {payAsset} quote…</div>
+            ) : pathEstimate ? (
+              <>
+                <div>Send amount: <strong>{Number(pathEstimate.send_amount ?? pathEstimate.sendAmount ?? 0).toFixed(7)} {payAsset}</strong></div>
+                <div>Max send with slippage: <strong>{Number(pathEstimate.max_send ?? pathEstimate.maxSend ?? 0).toFixed(7)} {payAsset}</strong></div>
+                <div style={{ fontSize: 12, color: quoteSeconds <= 5 ? '#b42318' : '#888' }}>
+                  Quote refreshes in {quoteSeconds}s
+                </div>
+              </>
+            ) : (
+              <div role="alert" style={{ color: '#b42318' }}>Quote unavailable — retrying…</div>
+            )}
           </div>
         )}
 
@@ -107,8 +211,8 @@ export default function CheckoutReviewModal({ lines, escrow, payingWith, blocked
 
         {escrow && (
           <p style={{ fontSize: 13, color: '#444', margin: '12px 0 0' }}>
-            🔒 Your payment is held in escrow and only released to the farmer when you confirm delivery
-            {autoReleaseDate ? `, or automatically on ${autoReleaseDate.toLocaleDateString()} (${autoReleaseDays} days)` : ''}.
+            🔒 Funds are held until you confirm delivery or {autoReleaseDays ?? 'N'} days pass (auto-release)
+            {autoReleaseDate ? ` — on ${autoReleaseDate.toLocaleDateString()}` : ''}.
           </p>
         )}
 
@@ -129,4 +233,3 @@ export default function CheckoutReviewModal({ lines, escrow, payingWith, blocked
     </div>
   );
 }
-
