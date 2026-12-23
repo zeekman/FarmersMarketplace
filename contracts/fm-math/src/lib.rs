@@ -11,6 +11,13 @@
 //! - The remainder (amount − fee) is never smaller than the true fractional value.
 //! - `fee + remainder == amount` exactly, so no strops are stranded.
 //!
+//! # Input domain
+//!
+//! `bps` is capped at [`BPS_DENOMINATOR`] (10 000 bps == 100 %); any value
+//! above 10 000 is rejected with [`MathError::InvalidBps`].  Negative `amount`
+//! values are rejected with [`MathError::InvalidAmount`] — fee arithmetic is
+//! only defined for non-negative amounts.
+//!
 //! # Overflow guard
 //!
 //! `compute_fee` uses `checked_mul` and returns `Err(MathError::Overflow)` when
@@ -23,19 +30,40 @@
 /// The basis-point denominator: 10 000 bps == 100 %.
 pub const BPS_DENOMINATOR: u32 = 10_000;
 
+/// Maximum platform fee in basis points (5 %).
+///
+/// Shared by `soroban-escrow` and `creator-earnings` so both enforce the same
+/// ceiling on caller-supplied fee rates.
+pub const MAX_FEE_BPS: u32 = 500;
+
+/// Minimum persistent/instance storage TTL, in ledgers.
+///
+/// Shared by `soroban-escrow` and `creator-earnings` so every state-changing
+/// entrypoint bumps entries by the same floor.
+pub const TTL_MIN: u32 = 17_280;
+
+/// Maximum persistent/instance storage TTL, in ledgers.
+pub const TTL_MAX: u32 = 535_680;
+
 /// Errors returned by the fee math functions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MathError {
     /// `amount * bps` overflowed `i128`.
     Overflow,
+    /// `bps` exceeded [`BPS_DENOMINATOR`] (10 000).
+    InvalidBps,
+    /// `amount` was negative.
+    InvalidAmount,
 }
 
 /// Compute `floor(amount * bps / BPS_DENOMINATOR)`.
 ///
-/// Returns `Err(MathError::Overflow)` when the intermediate product would
-/// overflow `i128`.  For contract code that has already validated its inputs
-/// against the Soroban ledger limits (amounts ≤ `i64::MAX` stroops for XLM,
-/// fee rates ≤ 10 000 bps) this will never error in practice.
+/// Returns `Err(MathError::InvalidAmount)` when `amount < 0`,
+/// `Err(MathError::InvalidBps)` when `bps > BPS_DENOMINATOR`, and
+/// `Err(MathError::Overflow)` when the intermediate product would overflow
+/// `i128`.  For contract code that has already validated its inputs against
+/// the Soroban ledger limits (amounts ≤ `i64::MAX` stroops for XLM, fee rates
+/// ≤ 10 000 bps) this will never error in practice.
 ///
 /// # Arguments
 ///
@@ -51,6 +79,12 @@ pub enum MathError {
 /// assert_eq!(compute_fee(0, 500).unwrap(), 0);
 /// ```
 pub fn compute_fee(amount: i128, bps: u32) -> Result<i128, MathError> {
+    if amount < 0 {
+        return Err(MathError::InvalidAmount);
+    }
+    if bps > BPS_DENOMINATOR {
+        return Err(MathError::InvalidBps);
+    }
     amount
         .checked_mul(bps as i128)
         .ok_or(MathError::Overflow)
@@ -151,6 +185,25 @@ mod unit_tests {
         assert_eq!(fee, 0);
         assert_eq!(rem, 0);
     }
+
+    #[test]
+    fn shared_constants_are_sane() {
+        assert_eq!(MAX_FEE_BPS, 500);
+        assert!(MAX_FEE_BPS < BPS_DENOMINATOR);
+        assert!(TTL_MIN > 0);
+        assert!(TTL_MIN < TTL_MAX);
+    fn bps_above_denominator_is_rejected() {
+        assert_eq!(compute_fee(1_000, BPS_DENOMINATOR + 1), Err(MathError::InvalidBps));
+        assert_eq!(split(1_000, BPS_DENOMINATOR + 1), Err(MathError::InvalidBps));
+        assert_eq!(compute_fee(1_000, u32::MAX), Err(MathError::InvalidBps));
+    }
+
+    #[test]
+    fn negative_amount_is_rejected() {
+        assert_eq!(compute_fee(-1, 500), Err(MathError::InvalidAmount));
+        assert_eq!(split(-1, 500), Err(MathError::InvalidAmount));
+        assert_eq!(compute_fee(i128::MIN, 0), Err(MathError::InvalidAmount));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +293,20 @@ mod prop_tests {
             let (fee, remainder) = split(amount, BPS_DENOMINATOR).unwrap();
             prop_assert_eq!(fee, amount);
             prop_assert_eq!(remainder, 0);
+        }
+
+        /// Any bps above 10_000 is rejected with MathError::InvalidBps.
+        #[test]
+        fn prop_bps_above_denominator_errors(amount in safe_amount(), bps in (BPS_DENOMINATOR + 1)..=u32::MAX) {
+            prop_assert_eq!(compute_fee(amount, bps), Err(MathError::InvalidBps));
+            prop_assert_eq!(split(amount, bps), Err(MathError::InvalidBps));
+        }
+
+        /// Negative amounts are rejected with MathError::InvalidAmount.
+        #[test]
+        fn prop_negative_amount_errors(amount in i128::MIN..0_i128, bps in valid_bps()) {
+            prop_assert_eq!(compute_fee(amount, bps), Err(MathError::InvalidAmount));
+            prop_assert_eq!(split(amount, bps), Err(MathError::InvalidAmount));
         }
     }
 }

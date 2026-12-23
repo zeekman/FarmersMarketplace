@@ -41,11 +41,56 @@ subscribers can filter deterministically.
 | `admin_accepted` | `(escrow, admin_accepted)` | `(admin,)` |
 | `reward_token_set` | `(escrow, reward_token_set)` | `(token,)` |
 | `idx_evict` | `(escrow, idx_evict)` | `(address, order_id)` |
+| `upgrade` | `(admin, upgrade)` | `()` |
+| `paused` | `(escrow, paused)` | `bool` |
+| `batch_release_error` | `(escrow, batch_release_error)` | `(order_id, code)` |
 
 `idx_evict` fires when a full buyer/farmer index drops its oldest settled entry
 to make room. The evicted escrow is still stored on-chain; only its index slot is
 lost. The backend DB is the system of record for full order history. (#1728)
-| `upgrade` | `(admin, upgrade)` | `()` |
+
+`paused` is emitted by `set_paused(bool)` (admin only) and carries the new paused
+flag. `get_config` also exposes the paused flag. (#1822)
+
+`batch_release_error` is emitted once per failed entry in a `batch_release` call,
+with the failing `order_id` and the `EscrowError` discriminant `code` (see
+"Batch release status codes" below). (#1824)
+
+## Emergency pause
+
+`set_paused(bool)` (admin only) toggles the contract's circuit breaker and emits
+`(escrow, paused) -> bool`. While paused, the following entrypoints fail with
+`EscrowError::Paused`:
+
+- `deposit`
+- `batch_deposit`
+- `release`
+- `batch_release`
+- `release_to_stream`
+- `multisig_release`
+- `auto_release`
+
+Refund-type exits remain available while paused so buyers can still recover
+funds: `claim_timeout_refund`, `refund`, and `cancel_by_farmer`. (#1822)
+
+## Batch release status codes
+
+`batch_release(order_ids) -> Vec<(u64, u32)>` returns one `(order_id, code)` pair
+per input order, capped by `MAX_BATCH_RELEASE = 20`. Duplicate order IDs in a
+single batch are rejected/deduplicated before processing.
+
+The `u32` status code mapping is:
+
+- `0` — success; the order was released and the normal `release` event was
+  emitted.
+- Any other value — the `EscrowError` discriminant for the failure (e.g. the
+  numeric value of the corresponding `EscrowError` variant).
+
+Each failed entry emits `(escrow, batch_release_error) -> (order_id, code)`,
+matching the `batch_credit` convention in `creator-earnings`. Off-chain
+consumers (e.g. the backend `confirmPayments` and `AutomaticOrderProcessor`)
+should map `code` through `services/escrowErrors.js` and log it per order.
+(#1824) |
 
 ## Migration notes
 

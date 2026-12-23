@@ -28,6 +28,8 @@ export default function TwoFactorAuth() {
   const [secret, setSecret] = useState(null);
   const [backupCodes, setBackupCodes] = useState([]);
   const [verificationCode, setVerificationCode] = useState('');
+  const [disableCode, setDisableCode] = useState('');
+  const [disablePassword, setDisablePassword] = useState('');
   const [msg, setMsg] = useState(null);
   const { confirm, confirmDialog } = useConfirm();
   const [saving, setSaving] = useState(false);
@@ -106,9 +108,11 @@ export default function TwoFactorAuth() {
     setSaving(true);
     setMsg(null);
     try {
-      await api.disable2FA();
+      await api.disable2FA({ code: disableCode.trim(), password: disablePassword });
       setMsg({ type: 'ok', text: '2FA disabled' });
       setEnabled(false);
+      setDisableCode('');
+      setDisablePassword('');
     } catch (err) {
       setMsg({ type: 'err', text: err.message || 'Failed to disable 2FA' });
     } finally {
@@ -158,8 +162,31 @@ export default function TwoFactorAuth() {
           <div style={{ ...s.warn, background: '#d8f3dc', border: '1px solid #2d6a4f', color: '#2d6a4f' }}>
             ✓ 2FA is enabled on your account.
           </div>
+          <div style={s.desc}>To disable 2FA, confirm your password and a current code.</div>
+          <label style={s.label} htmlFor="disable-2fa-password">Password</label>
+          <input
+            id="disable-2fa-password"
+            style={s.input}
+            type="password"
+            autoComplete="current-password"
+            value={disablePassword}
+            onChange={e => setDisablePassword(e.target.value)}
+          />
+          <label style={{ ...s.label, marginTop: 10 }} htmlFor="disable-2fa-code">Authenticator or backup code</label>
+          <input
+            id="disable-2fa-code"
+            style={s.input}
+            type="text"
+            autoComplete="one-time-code"
+            value={disableCode}
+            onChange={e => setDisableCode(e.target.value)}
+          />
           {msg && <div style={{ ...s.err, ...(msg.type === 'ok' ? { color: '#2d6a4f', background: '#d8f3dc' } : {}) }}>{msg.text}</div>}
-          <button style={s.btnDanger} onClick={handleDisable} disabled={saving}>
+          <button
+            style={{ ...s.btnDanger, opacity: disableCode.trim() && disablePassword ? 1 : 0.5 }}
+            onClick={handleDisable}
+            disabled={!disableCode.trim() || !disablePassword || saving}
+          >
             {saving ? 'Disabling...' : 'Disable 2FA'}
           </button>
         </>

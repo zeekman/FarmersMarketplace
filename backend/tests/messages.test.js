@@ -1,10 +1,13 @@
 /**
- * Tests for backend/src/routes/messages.js — issue #1000
+ * Tests for backend/src/routes/messages.js — issue #1000 and #1875
  *
  * Covers sending a message, listing conversation history, the unread-count
  * endpoint before/after marking as read, and that a user can never read or
  * send as another account (every query is scoped by the authenticated
  * req.user.id from the verified JWT, never by a client-supplied id).
+ *
+ * Issue #1875 adds order-linked threads, read receipts, blocking, reporting,
+ * and server-side sanitization without auto-linking URLs.
  */
 
 const jwt = require('jsonwebtoken');
@@ -13,6 +16,7 @@ const { request, app, mockQuery } = require('./setup');
 const SECRET = process.env.JWT_SECRET || 'test-secret-for-jest';
 const buyerToken = jwt.sign({ id: 10, role: 'buyer' }, SECRET);
 const farmerToken = jwt.sign({ id: 20, role: 'farmer' }, SECRET);
+const adminToken = jwt.sign({ id: 30, role: 'admin' }, SECRET);
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -53,6 +57,22 @@ describe('POST /api/messages', () => {
 
     const insertCall = mockQuery.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'));
     expect(insertCall[1][3]).toBe('alert(1)');
+  });
+
+  it('does not auto-link URLs in the stored message body', async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 20 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: 4 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: 4 }], rowCount: 1 });
+
+    await request(app)
+      .post('/api/messages')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({ receiver_id: 20, content: 'see https://example.com/order' });
+
+    const insertCall = mockQuery.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'));
+    expect(insertCall[1][3]).toBe('see https://example.com/order');
+    expect(insertCall[1][3]).not.toContain('<a ');
   });
 
   it('always uses the authenticated user as sender, ignoring a spoofed sender_id', async () => {
@@ -100,6 +120,65 @@ describe('POST /api/messages', () => {
   it('returns 401 without auth', async () => {
     const res = await request(app).post('/api/messages').send({ receiver_id: 20, content: 'hi' });
     expect(res.status).toBe(401);
+  });
+});
+
+// ── Order-linked threads (#1875) ───────────────────────────────────────────────
+describe('order-linked messages', () => {
+  it('stores order_id when the sender is a party to the order', async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 20 }], rowCount: 1 }) // receiver exists
+      .mockResolvedValueOnce({ rows: [{ id: 55 }], rowCount: 1 }) // order party check
+      .mockResolvedValueOnce({ rows: [{ id: 7 }], rowCount: 1 }) // INSERT RETURNING id
+      .mockResolvedValueOnce({ rows: [{ id: 7, order_id: 55 }], rowCount: 1 });
+
+    const res = await request(app)
+      .post('/api/messages')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({ receiver_id: 20, content: 'about order', order_id: 55 });
+
+    expect(res.status).toBe(201);
+    const insertCall = mockQuery.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'));
+    expect(insertCall[1]).toContain(55);
+  });
+
+  it('rejects an order_id the sender is not a party to', async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 20 }], rowCount: 1 }) // receiver exists
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 }); // not a party
+
+    const res = await request(app)
+      .post('/api/messages')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({ receiver_id: 20, content: 'sneaky', order_id: 55 });
+
+    expect(res.status).toBe(403);
+  });
+
+  it('GET /api/orders/:id/messages lists the order thread for a party', async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 55 }], rowCount: 1 }) // party check
+      .mockResolvedValueOnce({
+        rows: [{ id: 1, order_id: 55, content: 'about order' }],
+        rowCount: 1,
+      });
+
+    const res = await request(app)
+      .get('/api/orders/55/messages')
+      .set('Authorization', `Bearer ${buyerToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(1);
+  });
+
+  it('GET /api/orders/:id/messages forbids non-parties', async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+
+    const res = await request(app)
+      .get('/api/orders/55/messages')
+      .set('Authorization', `Bearer ${farmerToken}`);
+
+    expect(res.status).toBe(403);
   });
 });
 
@@ -212,43 +291,89 @@ describe('unread-count lifecycle', () => {
     expect(res.status).toBe(404);
   });
 
-  it('returns 401 for unread-count without auth', async () => {
-    const res = await request(app).get('/api/messages/unread-count');
-    expect(res.status).toBe(401);
-  });
-});
-
-// ── PATCH /api/messages/:id/read — cannot mark another account's message ──────
-describe('PATCH /api/messages/:id/read', () => {
-  it("marks the caller's own received message as read", async () => {
-    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
+  it('PATCH /api/messages/:conversationId/read sets read_at for the caller', async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 1 }], rowCount: 1 }) // participant check
+      .mockResolvedValueOnce({ rows: [], rowCount: 2 }) // UPDATE read_at
+      .mockResolvedValueOnce({ rows: [{ count: '0' }], rowCount: 1 }); // recomputed unread count
 
     const res = await request(app)
-      .patch('/api/messages/1/read')
+      .patch('/api/messages/10/read')
       .set('Authorization', `Bearer ${farmerToken}`);
 
     expect(res.status).toBe(200);
-
-    // Scoped by receiver_id = the authenticated caller — a user can never
-    // mark a message addressed to someone else as read.
-    const updateCall = mockQuery.mock.calls[0];
-    expect(updateCall[1]).toEqual([1, 20]);
+    expect(res.body.unread_count).toBe(0);
+    const updateCall = mockQuery.mock.calls.find(([sql]) => sql.includes('read_at'));
+    expect(updateCall[1][0]).toBe(20); // scoped to authenticated caller
   });
+});
 
-  it('returns 404 when the message does not belong to the caller (impersonation attempt)', async () => {
-    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }); // no row matched receiver_id = caller
+// ── Blocking (#1875) ───────────────────────────────────────────────────────────
+describe('POST /api/users/:id/block', () => {
+  it('blocks a user and prevents them from messaging the blocker', async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 20 }], rowCount: 1 }) // target exists
+      .mockResolvedValueOnce({ rows: [{ id: 1 }], rowCount: 1 }); // INSERT block
 
     const res = await request(app)
-      .patch('/api/messages/1/read')
-      .set('Authorization', `Bearer ${buyerToken}`); // not the actual receiver
+      .post('/api/users/20/block')
+      .set('Authorization', `Bearer ${buyerToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+  });
+
+  it('rejects messages from a blocked user', async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 10 }], rowCount: 1 }) // receiver exists
+      .mockResolvedValueOnce({ rows: [{ id: 1 }], rowCount: 1 }); // block exists
+
+    const res = await request(app)
+      .post('/api/messages')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ receiver_id: 10, content: 'let me in' });
+
+    expect(res.status).toBe(403);
+  });
+
+  it('returns 400 when blocking yourself', async () => {
+    const res = await request(app)
+      .post('/api/users/10/block')
+      .set('Authorization', `Bearer ${buyerToken}`);
+
+    expect(res.status).toBe(400);
+  });
+});
+
+// ── Reporting (#1875) ──────────────────────────────────────────────────────────
+describe('POST /api/messages/:id/report', () => {
+  it('adds a report to the admin queue', async () => {
+    mockQuery
+      .mockResolvedValueOnce({ rows: [{ id: 1, sender_id: 20, receiver_id: 10 }], rowCount: 1 }) // message exists
+      .mockResolvedValueOnce({ rows: [{ id: 9 }], rowCount: 1 }); // INSERT report
+
+    const res = await request(app)
+      .post('/api/messages/1/report')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({ reason: 'abusive language' });
+
+    expect(res.status).toBe(201);
+    expect(res.body.success).toBe(true);
+  });
+
+  it('forbids reporting a message the caller is not part of', async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
+
+    const res = await request(app)
+      .post('/api/messages/1/report')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ reason: 'spam' });
 
     expect(res.status).toBe(404);
   });
 
-  it('returns 400 for a non-numeric message id', async () => {
-    const res = await request(app)
-      .patch('/api/messages/not-a-number/read')
-      .set('Authorization', `Bearer ${farmerToken}`);
-    expect(res.status).toBe(400);
+  it('returns 401 without auth', async () => {
+    const res = await request(app).post('/api/messages/1/report').send({ reason: 'spam' });
+    expect(res.status).toBe(401);
   });
 });

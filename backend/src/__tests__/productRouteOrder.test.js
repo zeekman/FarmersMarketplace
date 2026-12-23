@@ -42,7 +42,7 @@ describe('product route ordering', () => {
     expect(response.status).toBe(200);
     expect(response.body.data).toEqual([]);
     expect(db.query.mock.calls[0][0]).toContain('COUNT(*)');
-    expect(db.query.mock.calls[0][1]).toContain('%tomato%');
+    expect(db.query.mock.calls[0][1]).toContain('"tomato"');
   });
 
   it('routes the products market alias before the product-id lookup', async () => {

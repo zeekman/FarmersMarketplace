@@ -1,11 +1,11 @@
 const router = require('express').Router();
-const jwt = require('jsonwebtoken');
 const logger = require('../logger');
 const db = require('../db/schema');
 const auth = require('../middleware/auth');
 const validate = require('../middleware/validate');
 const requireEmailVerified = require('../middleware/requireEmailVerified');
 const createPerUserRateLimiter = require('../middleware/rateLimitPerUser');
+const { disputeLimit } = require('../middleware/userRateLimits');
 
 const orderRateLimit = createPerUserRateLimiter(
   parseInt(process.env.RATE_LIMIT_ORDER_USER_MAX || '10', 10),
@@ -33,7 +33,13 @@ const {
 } = require('../utils/stellar');
 const StellarSdk = require('@stellar/stellar-sdk');
 const { estimateCarbonFootprint } = require('../utils/carbon');
-const { getPathPaymentSendMax } = require('../utils/stellar-payments');
+const {
+  validatePayAsset,
+  getSlippagePct,
+  computeMaxSend,
+  createSignedQuote,
+  verifySignedQuote,
+} = require('../utils/pathPayments');
 const {
   sendOrderEmails,
   sendLowStockAlert,
@@ -50,12 +56,14 @@ const {
 const { getTierPrice, reserveCoupon, releaseCoupon } = require('./coupons');
 const { checkGeoFence, checkCoordinateGeoFence } = require('../utils/geocheck');
 const { broadcastStockUpdate } = require('../utils/stockUpdates');
+const { broadcastOrderUpdate } = require('../utils/orderUpdates');
 const { couponNowExpression } = require('../utils/couponTime');
 const signerService = require('../services/signerService');
 const { transition } = require('../models/orderStatus');
 const { parsePagination, sendPaginated } = require('../utils/pagination');
-const sse = require('../utils/sse');
+const { orderStream } = require('./sseStreams');
 const { getRewardSummary, maxRedeemableTokens, redeemRewardTokens, reissueRedeemedTokens } = require('../utils/rewardTokens');
+const { getEscrowPaused } = require('../utils/escrowPause');
 
 // XLM per kg per km
 const SHIPPING_RATE = 0.001;
@@ -103,6 +111,26 @@ async function restoreProductStock(productId, quantity) {
   if (rows[0]) broadcastStockUpdate(productId, rows[0].quantity);
 }
 
+// #1822: emergency pause circuit breaker for escrow deposits/releases.
+// Refund-type exits (claim_timeout_refund, refund) intentionally stay available.
+async function rejectIfEscrowPaused(res) {
+  let paused = false;
+  try {
+    paused = await getEscrowPaused();
+  } catch (e) {
+    logger.warn('[orders] Unable to read escrow paused state', { error: e.message });
+    return false;
+  }
+  if (!paused) return false;
+  err(
+    res,
+    503,
+    'Escrow deposits are temporarily paused for maintenance. Please try again later.',
+    'escrow_paused'
+  );
+  return true;
+}
+
 // GET /api/orders/fee-preview
 router.get('/fee-preview', async (req, res) => {
   const amount = parseFloat(req.query.amount);
@@ -115,37 +143,74 @@ router.get('/fee-preview', async (req, res) => {
 
 // GET /api/orders/path-estimate — public DEX routing estimate (no auth required)
 router.get('/path-estimate', async (req, res) => {
-  const { source_asset, source_asset_issuer, amount_xlm } = req.query;
+  const { pay_asset, source_asset, source_asset_issuer, amount_xlm } = req.query;
 
-  if (!source_asset || source_asset === 'XLM') {
-    return err(res, 400, 'source_asset must be a non-XLM asset code', 'validation_error');
-  }
   const destAmount = parseFloat(amount_xlm);
   if (!amount_xlm || Number.isNaN(destAmount) || destAmount <= 0) {
     return err(res, 400, 'amount_xlm must be a positive number', 'validation_error');
   }
 
+  let assetCode;
+  let assetIssuer;
+  let normalizedPayAsset;
+  if (pay_asset !== undefined) {
+    let parsed;
+    try {
+      parsed = validatePayAsset(pay_asset);
+    } catch (e) {
+      return err(res, 400, e.message, e.code || 'validation_error');
+    }
+    if (parsed.isNative) {
+      return err(res, 400, 'pay_asset must be a non-native asset for path estimates', 'validation_error');
+    }
+    assetCode = parsed.code;
+    assetIssuer = parsed.issuer;
+    normalizedPayAsset = parsed.raw;
+  } else {
+    if (!source_asset || source_asset === 'XLM') {
+      return err(res, 400, 'source_asset must be a non-XLM asset code', 'validation_error');
+    }
+    assetCode = source_asset;
+    assetIssuer = source_asset_issuer || undefined;
+    normalizedPayAsset = assetIssuer ? `${assetCode}:${assetIssuer}` : assetCode;
+  }
+
   try {
     const estimate = await getPathPaymentEstimate({
-      sourceAssetCode: source_asset,
-      sourceAssetIssuer: source_asset_issuer || undefined,
+      sourceAssetCode: assetCode,
+      sourceAssetIssuer: assetIssuer,
       destAmount,
     });
-    const slippagePct = parseFloat(process.env.PATH_PAYMENT_SLIPPAGE_PCT ?? '0.5');
-    const sendMax = getPathPaymentSendMax(estimate.sourceAmount, slippagePct);
+    const slippagePct = getSlippagePct();
+    const sendMax = computeMaxSend(estimate.sourceAmount, slippagePct);
+    const quote = createSignedQuote({
+      payAsset: normalizedPayAsset,
+      destAmount,
+      sourceAmount: estimate.sourceAmount,
+      maxSend: sendMax,
+      slippagePct,
+      path: estimate.path,
+    });
     return res.json({
       success: true,
-      source_asset,
+      quote_id: quote.quoteId,
+      pay_asset: normalizedPayAsset,
+      source_asset: assetCode,
+      source_asset_issuer: assetIssuer || null,
       source_amount: estimate.sourceAmount,
       send_max: sendMax,
+      max_send: sendMax,
       dest_asset: 'XLM',
       dest_amount: destAmount,
       path: estimate.path,
       slippage_pct: slippagePct,
+      quoted_at: quote.quotedAt,
+      expires_at: quote.expiresAt,
+      ttl_seconds: quote.ttlSeconds,
     });
   } catch (e) {
     if (e.code === 'no_path') {
-      return res.status(402).json({ success: false, code: 'no_payment_path', message: e.message });
+      return res.status(422).json({ success: false, code: 'no_payment_path', message: e.message });
     }
     throw e;
   }
@@ -161,6 +226,8 @@ async function handleBundleOrder(req, res, bundle_id, address_id, coupon_code, u
   );
   const bundle = bundleRows[0];
   if (!bundle) return err(res, 404, 'Bundle not found', 'not_found');
+
+  if (use_soroban_escrow && (await rejectIfEscrowPaused(res))) return;
 
   const { rows: bundleItems } = await db.query(
     `SELECT bi.*, p.name as product_name, p.quantity as stock, p.price as product_price,
@@ -317,6 +384,7 @@ async function handleBundleOrder(req, res, bundle_id, address_id, coupon_code, u
     paymentSubmitted = true;
     for (const orderId of orderIds) {
       await db.query('UPDATE orders SET status = $1, stellar_tx_hash = $2 WHERE id = $3', ['paid', txHash, orderId]);
+      broadcastOrderUpdate(req.user.id, orderId, 'paid');
     }
     const savings = parseFloat((individualTotal - totalPrice).toFixed(7));
     const responseData = {
@@ -359,6 +427,7 @@ async function handleBundleOrder(req, res, bundle_id, address_id, coupon_code, u
         await tx.query('UPDATE products SET quantity = quantity + $1 WHERE id = $2', [item.quantity, item.product_id]);
       }
     });
+    for (const orderId of orderIds) broadcastOrderUpdate(req.user.id, orderId, 'failed');
     const errorData = { success: false, message: 'Payment failed: ' + e.message, code: 'payment_failed', orderIds };
     if (idempotencyKey) await cacheResponse(idempotencyKey, { ...errorData, _status: 402 }, undefined, req.user.id);
     return res.status(402).json(errorData);
@@ -379,11 +448,47 @@ const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, async (req, res) => {
   if (req.user.role !== 'buyer') return err(res, 403, 'Only buyers can place orders', 'forbidden');
 
-  const { product_id, quantity, address_id, coupon_code, use_soroban_escrow, custom_price, weight, source_asset, bundle_id, source_asset_code, source_asset_issuer, max_source_amount } = req.body;
+  const {
+    product_id,
+    quantity,
+    address_id,
+    coupon_code,
+    use_soroban_escrow,
+    custom_price,
+    weight,
+    source_asset,
+    bundle_id,
+    source_asset_code,
+    source_asset_issuer,
+    max_source_amount,
+    pay_asset,
+    quote_id,
+    quote_expires_at,
+  } = req.body;
 
-  // Resolve path-payment asset from flat fields (preferred) or legacy nested object
-  const _sourceAssetCode = source_asset_code || (source_asset && source_asset.code);
-  const _sourceAssetIssuer = source_asset_issuer || (source_asset && source_asset.issuer);
+  // Resolve path-payment asset: prefer `pay_asset` (`native` or `CODE:ISSUER`, allow-list validated),
+  // falling back to legacy `source_asset_code`/`source_asset` fields for backward compatibility.
+  let _sourceAssetCode = source_asset_code || (source_asset && source_asset.code);
+  let _sourceAssetIssuer = source_asset_issuer || (source_asset && source_asset.issuer);
+  let normalizedPayAsset = 'native';
+  if (pay_asset !== undefined) {
+    let parsedPayAsset;
+    try {
+      parsedPayAsset = validatePayAsset(pay_asset);
+    } catch (e) {
+      return err(res, 400, e.message, e.code || 'validation_error');
+    }
+    normalizedPayAsset = parsedPayAsset.raw;
+    if (parsedPayAsset.isNative) {
+      _sourceAssetCode = null;
+      _sourceAssetIssuer = null;
+    } else {
+      _sourceAssetCode = parsedPayAsset.code;
+      _sourceAssetIssuer = parsedPayAsset.issuer;
+    }
+  } else if (_sourceAssetCode && _sourceAssetCode !== 'XLM') {
+    normalizedPayAsset = _sourceAssetIssuer ? `${_sourceAssetCode}:${_sourceAssetIssuer}` : _sourceAssetCode;
+  }
   const idempotencyKey = req.headers['idempotency-key'] || req.headers['x-idempotency-key'];
 
   if (!idempotencyKey || !UUID_V4_RE.test(idempotencyKey)) {
@@ -423,6 +528,8 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
   if (bundle_id) {
     return await handleBundleOrder(req, res, bundle_id, address_id, coupon_code, use_soroban_escrow, idempotencyKey);
   }
+
+  if (use_soroban_escrow && (await rejectIfEscrowPaused(res))) return;
 
   const { rows: prodRows } = await db.query(
     `SELECT p.*, u.stellar_public_key as farmer_wallet, u.id as farmer_id
@@ -612,8 +719,38 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
   // Path payment pre-flight — verify the DEX path and compute sendMax BEFORE creating the
   // order so that the order is never persisted when no valid path exists.
   let pathSendMax = null;
+  let pathHops = [];
+  let pathEstimatedSourceAmount = null;
+  let verifiedQuote = null;
   if (usePathPayment) {
-    const slippagePct = parseFloat(process.env.PATH_PAYMENT_SLIPPAGE_PCT ?? '0.5');
+    // Enforce 30s price quote expiration when client submits a quote_id or quote_expires_at.
+    if (quote_id) {
+      try {
+        verifiedQuote = verifySignedQuote(quote_id, {
+          expectedPayAsset: normalizedPayAsset,
+          expectedDestAmount: totalPrice,
+        });
+      } catch (qErr) {
+        if (qErr.code === 'quote_expired' || qErr.code === 'quote_mismatch') {
+          return res.status(422).json({ success: false, code: qErr.code, message: qErr.message });
+        }
+        return err(res, 400, qErr.message, qErr.code || 'invalid_quote');
+      }
+    } else if (quote_expires_at) {
+      const expMs = Date.parse(quote_expires_at);
+      if (Number.isNaN(expMs)) {
+        return err(res, 400, 'quote_expires_at must be a valid ISO timestamp', 'invalid_quote');
+      }
+      if (Date.now() > expMs) {
+        return res.status(422).json({
+          success: false,
+          code: 'quote_expired',
+          message: 'Price quote has expired; please request a new quote',
+        });
+      }
+    }
+
+    const slippagePct = getSlippagePct();
     let estimate;
     try {
       estimate = await getPathPaymentEstimate({
@@ -621,16 +758,33 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
         sourceAssetIssuer: _sourceAssetIssuer,
         destAmount: totalPrice,
       });
-    } catch {
-      return res.status(402).json({ success: false, code: 'no_payment_path', message: 'No payment path found' });
+    } catch (pathErr) {
+      return res.status(422).json({
+        success: false,
+        code: 'no_payment_path',
+        message: pathErr.message || 'No payment path found',
+      });
     }
-    const slippageAdjusted = getPathPaymentSendMax(estimate.sourceAmount, slippagePct);
+    pathHops = estimate.path || [];
+    pathEstimatedSourceAmount = estimate.sourceAmount;
+    const slippageAdjusted = computeMaxSend(estimate.sourceAmount, slippagePct);
     if (max_source_amount != null && parseFloat(max_source_amount) < estimate.sourceAmount) {
-      return res.status(402).json({ success: false, code: 'no_payment_path', message: 'max_source_amount is below the current path rate' });
+      return res.status(422).json({ success: false, code: 'no_payment_path', message: 'max_source_amount is below the current path rate' });
     }
-    pathSendMax = max_source_amount != null
-      ? parseFloat(parseFloat(max_source_amount).toFixed(7))
-      : slippageAdjusted;
+    if (verifiedQuote && estimate.sourceAmount > verifiedQuote.max_send) {
+      return res.status(422).json({
+        success: false,
+        code: 'slippage_exceeded',
+        message: 'Live DEX rate exceeded quoted max_send; please request a new quote',
+      });
+    }
+    if (max_source_amount != null) {
+      pathSendMax = parseFloat(parseFloat(max_source_amount).toFixed(7));
+    } else if (verifiedQuote) {
+      pathSendMax = verifiedQuote.max_send;
+    } else {
+      pathSendMax = slippageAdjusted;
+    }
   } else {
     // Standard XLM balance check (skipped for path payments)
     const balance = await getBalance(buyer.stellar_public_key);
@@ -673,46 +827,17 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
   }
 
   let orderRows;
-  let reservedQuantity;
   try {
     ({ rows: orderRows } = await db.query(
       `INSERT INTO orders (buyer_id, product_id, quantity, total_price, custom_price, status, address_id, fiat_currency, fiat_rate, fiat_total)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
       [req.user.id, product_id, quantity, totalPrice, custom_price || null, 'pending', address_id || null, fiatCurrency, fiatRate, fiatTotal]
     ));
-    ({ orderRows, reservedQuantity } = await db.withTransaction(async (tx) => {
-      const { rows: reservedRows } = await tx.query(
-        `UPDATE products
-         SET quantity = quantity - $1
-         WHERE id = $2
-           AND quantity >= $1
-           AND active = true
-           AND (available_from IS NULL OR available_from <= CURRENT_TIMESTAMP)
-           AND (available_until IS NULL OR available_until >= CURRENT_TIMESTAMP)
-           AND (best_before IS NULL OR best_before >= CURRENT_DATE)
-         RETURNING quantity`,
-        [quantity, product_id]
-      );
-      if (!reservedRows[0]) {
-        const stockError = new Error('Insufficient stock or product no longer available');
-        stockError.status = 409;
-        stockError.code = 'insufficient_stock';
-        stockError.publicMessage = stockError.message;
-        throw stockError;
-      }
-      const { rows } = await tx.query(
-        `INSERT INTO orders (buyer_id, product_id, quantity, total_price, custom_price, status, address_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-        [req.user.id, product_id, quantity, totalPrice, custom_price || null, 'pending', address_id || null]
-      );
-      return { orderRows: rows, reservedQuantity: reservedRows[0].quantity };
-    }));
   } catch (error) {
-    if (error.code === 'insufficient_stock') return err(res, 409, error.message, error.code);
+    await restoreProductStock(product_id, quantity).catch(() => {});
     logger.error('[orders] Failed to create order after stock reservation', { error: error.message });
     return err(res, 500, 'Unable to create order', 'order_creation_failed');
   }
-  broadcastStockUpdate(product_id, reservedQuantity);
   const orderId = orderRows[0].id;
   let couponUseId = null;
   if (appliedCoupon && req.body.payment_method !== 'sep7') {
@@ -797,11 +922,36 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
 
   // Payment processing
   let paymentSubmitted = false;
+  let conversionTxHash = null;
   try {
     let txHash;
     let balanceId = null;
 
     if (use_soroban_escrow) {
+      // Convert-then-Escrow (see docs/PATH_PAYMENTS.md): when paying with a non-native
+      // asset into Soroban escrow, atomically convert the buyer's pay_asset to exact
+      // totalPrice XLM via self-addressed pathPaymentStrictReceive before depositing XLM.
+      if (usePathPayment) {
+        const convResult = await signerService.signAndSubmit({
+          userId: req.user.id,
+          purpose: 'escrow_path_conversion',
+          req,
+          buildTx: async ({ secretKey }) => {
+            return pathPayment({
+              senderSecret: secretKey,
+              sourceAssetCode: _sourceAssetCode,
+              sourceAssetIssuer: _sourceAssetIssuer,
+              sendMax: pathSendMax,
+              receiverPublicKey: buyer.stellar_public_key,
+              destAmount: totalPrice,
+              path: pathHops,
+              memo: `Order#${orderId}`,
+            });
+          },
+        });
+        conversionTxHash = convResult.txHash;
+      }
+
       const timeoutDays = parseInt(process.env.SOROBAN_ESCROW_TIMEOUT_DAYS || '14', 10);
       const timeoutUnix = Math.floor(Date.now() / 1000) + timeoutDays * 24 * 60 * 60;
 
@@ -891,6 +1041,7 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
             sendMax: pathSendMax,
             receiverPublicKey: product.farmer_wallet,
             destAmount: totalPrice,
+            path: pathHops,
             memo: `Order#${orderId}`,
           });
         },
@@ -916,6 +1067,7 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
       paymentSubmitted = true;
       await db.query('UPDATE orders SET status = $1, stellar_tx_hash = $2 WHERE id = $3', ['paid', txHash, orderId]);
     }
+    broadcastOrderUpdate(req.user.id, orderId, 'paid');
 
     const { rows: farmerRows } = await db.query(
       'SELECT id, name, email, stellar_public_key FROM users WHERE id = $1',
@@ -984,10 +1136,12 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
       preorderDeliveryDate: product.preorder_delivery_date || null,
       claimableBalanceId: balanceId,
       sourceAsset: usePathPayment ? _sourceAssetCode : 'XLM',
+      payAsset: normalizedPayAsset,
+      maxSend: usePathPayment ? pathSendMax : undefined,
+      estimatedSourceAmount: usePathPayment ? pathEstimatedSourceAmount : undefined,
+      conversionTxHash: conversionTxHash || undefined,
       rewardRedemption: rewardTokens > 0 ? { tokens: rewardTokens, discount: rewardDiscount, txHash: rewardRedeemTxHash } : undefined,
     };
-    if (idempotencyKey) await cacheResponse(idempotencyKey, { ...responseData, _status: 200 }, undefined, req.user.id);
-    return res.status(200).json(responseData);
     if (idempotencyKey) await cacheResponse(idempotencyKey, { ...responseData, _status: 201 }, undefined, req.user.id);
     return res.status(201).json(responseData);
   } catch (e) {
@@ -997,7 +1151,7 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
       // Path payment orders must not be persisted on failure — delete the pending row
       await db.query('DELETE FROM orders WHERE id = $1', [orderId]);
       await restoreProductStock(product_id, quantity);
-      return res.status(402).json({ success: false, code: 'no_payment_path', message: e.message || 'Path payment could not be completed' });
+      return res.status(422).json({ success: false, code: 'no_payment_path', message: e.message || 'Path payment could not be completed' });
     }
     if (rewardRedeemTxHash) {
       reissueRedeemedTokens({ buyerPublicKey: buyer.stellar_public_key, orderId, amount: rewardTokens })
@@ -1273,6 +1427,7 @@ router.post('/:id/escrow', auth, async (req, res) => {
   const order = rows[0];
   if (!order) return err(res, 404, 'Order not found', 'not_found');
   if (order.escrow_status === 'funded') return err(res, 409, 'Escrow already funded', 'already_funded');
+  if (await rejectIfEscrowPaused(res)) return;
 
   const { rows: buyerRows } = await db.query(
     'SELECT stellar_public_key FROM users WHERE id = $1',
@@ -1304,6 +1459,7 @@ router.post('/:id/escrow', auth, async (req, res) => {
       'UPDATE orders SET status = $1, stellar_tx_hash = $2, escrow_balance_id = $3, escrow_status = $4, timeout_unix = $5 WHERE id = $6',
       ['paid', result.txHash, `soroban:${order.id}`, 'funded', timeoutUnix, order.id]
     );
+    broadcastOrderUpdate(order.buyer_id, order.id, 'paid');
     return res.json({ success: true, txHash: result.txHash });
   } catch (e) {
     return res.status(402).json({ success: false, message: 'Escrow funding failed: ' + e.message, code: 'escrow_failed' });
@@ -1311,7 +1467,7 @@ router.post('/:id/escrow', auth, async (req, res) => {
 });
 
 // POST /api/orders/:id/dispute
-router.post('/:id/dispute', auth, async (req, res) => {
+router.post('/:id/dispute', auth, disputeLimit, async (req, res) => {
   const { rows } = await db.query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
   const order = rows[0];
   if (!order || (order.buyer_id !== req.user.id && req.user.role !== 'farmer'))
@@ -1348,13 +1504,6 @@ router.post('/:id/refund', auth, async (req, res) => {
     return err(res, 400, 'Not a Soroban order', 'invalid_state');
 
   try {
-    const result = await invokeEscrowContract({ action: 'refund', senderSecret: await decryptUserSecretKey(uRows[0].stellar_secret_key), orderId: Number(order.id), userId: req.user.id });
-    // Record the settlement separately: stellar_tx_hash keeps the buyer's
-    // original payment transaction and must never be overwritten.
-    await db.query(
-      'UPDATE orders SET escrow_status = $1, settlement_tx_hash = $2, settlement_type = $3, settled_at = CURRENT_TIMESTAMP WHERE id = $4',
-      ['refunded', result.txHash, 'refund', order.id]
-    );
     const result = await signerService.signAndSubmit({
       userId: req.user.id,
       purpose: 'order_refund',
@@ -1368,7 +1517,12 @@ router.post('/:id/refund', auth, async (req, res) => {
         });
       },
     });
-    await db.query('UPDATE orders SET escrow_status = $1, stellar_tx_hash = $2 WHERE id = $3', ['refunded', result.txHash, order.id]);
+    // Record the settlement separately: stellar_tx_hash keeps the buyer's
+    // original payment transaction and must never be overwritten.
+    await db.query(
+      'UPDATE orders SET escrow_status = $1, settlement_tx_hash = $2, settlement_type = $3, settled_at = CURRENT_TIMESTAMP WHERE id = $4',
+      ['refunded', result.txHash, 'refund', order.id]
+    );
     return res.json({ success: true, txHash: result.txHash });
   } catch (e) {
     const escrowErr = parseEscrowError(e, 'soroban');
@@ -1396,9 +1550,6 @@ async function claimOrderBalance(res, order, farmerId, message) {
     return err(res, 400, 'Soroban escrow is released by the buyer, not claimed', 'invalid_state');
   }
   try {
-    const txHash = await claimBalance({
-      claimantSecret: await decryptUserSecretKey(rows[0].stellar_secret_key),
-      balanceId: order.escrow_balance_id,
     const { txHash } = await signerService.signAndSubmit({
       userId: farmerId,
       purpose: 'order_claim_balance',
@@ -1588,51 +1739,8 @@ router.post('/:id/submit', auth, async (req, res) => {
   }
 });
 
-// SSE clients map: userId -> Set of response objects
-const orderClients = new Map();
-
-function broadcastOrderUpdate(userId, orderId, status) {
-  const clients = orderClients.get(userId);
-  if (!clients) return;
-  const payload = `data: ${JSON.stringify({ id: orderId, status })}\n\n`;
-  for (const res of clients) {
-    try { res.write(payload); } catch { /* ignore */ }
-  }
-}
-
 // GET /api/orders/stream — SSE for real-time order status (auth via ?token= query param)
-router.get('/stream', async (req, res) => {
-  const token = req.query.token;
-  if (!token) return res.status(401).json({ error: 'No token' });
-  let user;
-  try {
-    user = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
-    if (user.scope !== 'stream') return res.status(401).json({ error: 'Invalid token' });
-  } catch {
-    return res.status(401).json({ error: 'Invalid token' });
-  }
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  if (!orderClients.has(user.id)) orderClients.set(user.id, new Set());
-  orderClients.get(user.id).add(res);
-  const unregisterSse = sse.register(res);
-
-  const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 30000);
-
-  req.on('close', () => {
-    clearInterval(heartbeat);
-    unregisterSse();
-    const clients = orderClients.get(user.id);
-    if (clients) {
-      clients.delete(res);
-      if (clients.size === 0) orderClients.delete(user.id);
-    }
-  });
-});
+router.get('/stream', orderStream);
 
 // GET /api/orders/:id/carbon — on-chain carbon offset record + shareable certificate URL
 router.get('/:id/carbon', auth, async (req, res) => {

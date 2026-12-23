@@ -38,6 +38,10 @@ const EnvSchema = z.object({
   DB_QUERY_TIMEOUT_POSTGRES: z.coerce.number().int().positive().default(10000),
   REDIS_URL: z.string().optional(),
 
+  // Realtime (SSE) fan-out
+  REALTIME_BACKEND: z.enum(['memory', 'redis', 'pg']).optional().or(z.literal('').transform(() => undefined)),
+  SSE_MAX_CONNECTIONS_PER_USER: z.coerce.number().int().positive().default(5),
+
   // Origins / CORS
   CLIENT_ORIGIN: z.string().default('http://localhost:3000'),
   FRONTEND_ORIGIN: z.string().default('http://localhost:5173'),
@@ -63,6 +67,14 @@ const EnvSchema = z.object({
   // Rate limiting
   RATE_LIMIT_AUTH_MAX: z.coerce.number().int().positive().default(10),
   RATE_LIMIT_GENERAL_MAX: z.coerce.number().int().positive().default(100),
+  // Per-user write limits (see middleware/userRateLimits.js)
+  RATE_LIMIT_MESSAGE_USER_MAX: z.coerce.number().int().positive().default(30),
+  RATE_LIMIT_MESSAGE_USER_DAILY_MAX: z.coerce.number().int().positive().default(200),
+  RATE_LIMIT_REVIEW_USER_MAX: z.coerce.number().int().positive().default(10),
+  RATE_LIMIT_DISPUTE_USER_MAX: z.coerce.number().int().positive().default(5),
+  RATE_LIMIT_ALERT_USER_MAX: z.coerce.number().int().positive().default(50),
+  RATE_LIMIT_BULK_UPLOAD_USER_MAX: z.coerce.number().int().positive().default(5),
+  RATE_LIMIT_BULK_PREVIEW_USER_MAX: z.coerce.number().int().positive().default(30),
 
   // Platform fee
   PLATFORM_FEE_PERCENT: z.coerce.number().nonnegative().optional(),
@@ -93,6 +105,9 @@ const EnvSchema = z.object({
 
   // DEX / order book
   USDC_ISSUER: z.string().default('GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN'),
+  ALLOWED_PAY_ASSETS: z.string().optional(),
+  PATH_PAYMENT_SLIPPAGE_PCT: z.coerce.number().min(0).max(50).default(0.5),
+  PATH_QUOTE_TTL_SECONDS: z.coerce.number().int().positive().default(30),
 
   // Web Push
   WEB_PUSH_VAPID_PUBLIC_KEY: z.string().optional(),
@@ -114,6 +129,14 @@ const EnvSchema = z.object({
   // Swagger UI
   SWAGGER_ENABLED: z.enum(['true', 'false']).default('true'),
 }).superRefine((data, ctx) => {
+  const realtimeRequires = { redis: 'REDIS_URL', pg: 'DATABASE_URL' }[data.REALTIME_BACKEND];
+  if (realtimeRequires && !data[realtimeRequires]) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['REALTIME_BACKEND'],
+      message: `REALTIME_BACKEND=${data.REALTIME_BACKEND} requires ${realtimeRequires}`,
+    });
+  }
   if (data.NODE_ENV !== 'production') return;
 
   if (isWeakSecret(data.JWT_SECRET)) {
@@ -209,6 +232,11 @@ const config = {
   rewardTokenCode: env.REWARD_TOKEN_CODE || 'FRT',
   rewardTokenIssuer: env.REWARD_TOKEN_ISSUER || null,
   usdcIssuer: env.USDC_ISSUER,
+  allowedPayAssets: env.ALLOWED_PAY_ASSETS
+    ? env.ALLOWED_PAY_ASSETS.split(',').map((s) => s.trim()).filter(Boolean)
+    : ['native', `USDC:${env.USDC_ISSUER}`],
+  pathPaymentSlippagePct: env.PATH_PAYMENT_SLIPPAGE_PCT,
+  pathQuoteTtlSeconds: env.PATH_QUOTE_TTL_SECONDS,
 
   // Origins / federation
   clientOrigin: env.CLIENT_ORIGIN,
@@ -225,6 +253,16 @@ const config = {
   // Background jobs / Swagger
   runJobs: env.RUN_JOBS === 'true',
   swaggerEnabled: env.SWAGGER_ENABLED === 'true',
+  // Per-user write limits
+  userRateLimits: {
+    messagesPerMinute: env.RATE_LIMIT_MESSAGE_USER_MAX,
+    messagesPerDay: env.RATE_LIMIT_MESSAGE_USER_DAILY_MAX,
+    reviewsPerHour: env.RATE_LIMIT_REVIEW_USER_MAX,
+    disputesPerDay: env.RATE_LIMIT_DISPUTE_USER_MAX,
+    alertsPerDay: env.RATE_LIMIT_ALERT_USER_MAX,
+    bulkUploadsPerHour: env.RATE_LIMIT_BULK_UPLOAD_USER_MAX,
+    bulkPreviewsPerHour: env.RATE_LIMIT_BULK_PREVIEW_USER_MAX,
+  },
 };
 
 module.exports = config;

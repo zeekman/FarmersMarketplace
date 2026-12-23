@@ -166,6 +166,7 @@ export default function Navbar() {
         {user ? (
           <>
             <NavLink to="/marketplace" style={navLinkStyle} onClick={closeDrawer}>Browse</NavLink>
+            <NavLink to="/auctions" style={navLinkStyle} onClick={closeDrawer}>{i18n.t('nav.auctions', 'Auctions')}</NavLink>
             {user.role === 'farmer' && <NavLink to="/dashboard" style={navLinkStyle} onClick={closeDrawer}>Dashboard</NavLink>}
             {user.role === 'buyer' && <NavLink to="/orders" style={navLinkStyle} onClick={closeDrawer}>Orders</NavLink>}
             {user.role === 'buyer' && <NavLink to="/subscriptions" style={navLinkStyle} onClick={closeDrawer}>Subscriptions</NavLink>}
@@ -193,13 +194,20 @@ export default function Navbar() {
                 {unreadCount > 99 ? '99+' : unreadCount}
               </span>
             )}
-            <button style={s.toggleBtn} onClick={toggleTheme} aria-label="Toggle dark mode">{theme === 'light' ? '🌙' : '☀️'}</button>
-            <button style={{ ...s.toggleBtn, fontSize: 12, minWidth: 120, color: '#fff' }} onClick={handleLogout}>Logout</button>
+            <button style={s.toggleBtn} onClick={toggleTheme} aria-label="Toggle dark mode">
+              {theme === 'dark' ? '☀️' : '🌙'}
+            </button>
+            <button style={s.btn} onClick={handleLogout}>Logout</button>
           </>
         ) : (
           <>
+            <NavLink to="/marketplace" style={navLinkStyle} onClick={closeDrawer}>Browse</NavLink>
+            <NavLink to="/auctions" style={navLinkStyle} onClick={closeDrawer}>{i18n.t('nav.auctions', 'Auctions')}</NavLink>
             <NavLink to="/login" style={navLinkStyle} onClick={closeDrawer}>Login</NavLink>
             <NavLink to="/register" style={navLinkStyle} onClick={closeDrawer}>Register</NavLink>
+            <button style={s.toggleBtn} onClick={toggleTheme} aria-label="Toggle dark mode">
+              {theme === 'dark' ? '☀️' : '🌙'}
+            </button>
           </>
         )}
       </div>

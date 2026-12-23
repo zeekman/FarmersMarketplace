@@ -85,13 +85,12 @@ function memoryLimit(key, maxRequests, windowMs) {
 }
 
 async function checkRateLimit(key, maxRequests, windowMs) {
-  if (cache.isReady()) {
-    try {
-      const client = cache.client;
-      return await redisLimit(client, key, maxRequests, windowMs);
-    } catch (e) {
-      logger.debug('[ratelimit] Redis operation failed, falling back to memory', { error: e.message });
+  try {
+    if (cache.isReady()) {
+      return await redisLimit(cache.client, key, maxRequests, windowMs);
     }
+  } catch (e) {
+    logger.debug('[ratelimit] Redis operation failed, falling back to memory', { error: e.message });
   }
   return memoryLimit(key, maxRequests, windowMs);
 }
@@ -115,12 +114,25 @@ function send429(res) {
 
 /**
  * Per-authenticated-user rate limiter.
+ *
+ * By default the counter is keyed on the request path. Pass `name` to use one
+ * counter per user for the whole action instead. That is needed when the route
+ * has a path parameter (each id would otherwise get a fresh quota), is mounted at
+ * several paths (/api and /api/v1), or has more than one limiter (they would
+ * otherwise increment the same counter).
+ *
+ * @param {number} maxRequests
+ * @param {number} windowMs
+ * @param {object} [options]
+ * @param {string} [options.name] counter name, shared by every route using it
+ * @param {string[]} [options.exemptRoles] roles that are never limited
  */
-function createPerUserRateLimiter(maxRequests, windowMs) {
+function createPerUserRateLimiter(maxRequests, windowMs, { name, exemptRoles = [] } = {}) {
   return async (req, res, next) => {
     if (!req.user) return err(res, 401, 'Authentication required', 'missing_token');
+    if (exemptRoles.includes(req.user.role)) return next();
 
-    const key = `ratelimit:user:${req.user.id}:${req.baseUrl}${req.path}`;
+    const key = `ratelimit:user:${req.user.id}:${name || `${req.baseUrl}${req.path}`}`;
     const { allowed, count, retryAfterMs } = await checkRateLimit(key, maxRequests, windowMs);
 
     setStandardHeaders(res, maxRequests, count, retryAfterMs);
