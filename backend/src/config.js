@@ -29,6 +29,10 @@ const EnvSchema = z.object({
   DB_QUERY_TIMEOUT_POSTGRES: z.coerce.number().int().positive().default(10000),
   REDIS_URL: z.string().optional(),
 
+  // Realtime (SSE) fan-out
+  REALTIME_BACKEND: z.enum(['memory', 'redis', 'pg']).optional().or(z.literal('').transform(() => undefined)),
+  SSE_MAX_CONNECTIONS_PER_USER: z.coerce.number().int().positive().default(5),
+
   // Origins / CORS
   CLIENT_ORIGIN: z.string().default('http://localhost:3000'),
   FRONTEND_ORIGIN: z.string().default('http://localhost:5173'),
@@ -54,6 +58,14 @@ const EnvSchema = z.object({
   // Rate limiting
   RATE_LIMIT_AUTH_MAX: z.coerce.number().int().positive().default(10),
   RATE_LIMIT_GENERAL_MAX: z.coerce.number().int().positive().default(100),
+  // Per-user write limits (see middleware/userRateLimits.js)
+  RATE_LIMIT_MESSAGE_USER_MAX: z.coerce.number().int().positive().default(30),
+  RATE_LIMIT_MESSAGE_USER_DAILY_MAX: z.coerce.number().int().positive().default(200),
+  RATE_LIMIT_REVIEW_USER_MAX: z.coerce.number().int().positive().default(10),
+  RATE_LIMIT_DISPUTE_USER_MAX: z.coerce.number().int().positive().default(5),
+  RATE_LIMIT_ALERT_USER_MAX: z.coerce.number().int().positive().default(50),
+  RATE_LIMIT_BULK_UPLOAD_USER_MAX: z.coerce.number().int().positive().default(5),
+  RATE_LIMIT_BULK_PREVIEW_USER_MAX: z.coerce.number().int().positive().default(30),
 
   // Platform fee
   PLATFORM_FEE_PERCENT: z.coerce.number().nonnegative().optional(),
@@ -102,6 +114,14 @@ const EnvSchema = z.object({
   // Freshness alerts
   FRESHNESS_ALERT_DAYS: z.coerce.number().int().positive().default(3),
 }).superRefine((data, ctx) => {
+  const realtimeRequires = { redis: 'REDIS_URL', pg: 'DATABASE_URL' }[data.REALTIME_BACKEND];
+  if (realtimeRequires && !data[realtimeRequires]) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['REALTIME_BACKEND'],
+      message: `REALTIME_BACKEND=${data.REALTIME_BACKEND} requires ${realtimeRequires}`,
+    });
+  }
   if (data.NODE_ENV !== 'production') return;
   if (!data.REFRESH_TOKEN_SECRET) {
     ctx.addIssue({
@@ -174,6 +194,17 @@ const config = {
   redisUrl: env.REDIS_URL || null,
   GEO_API_TIMEOUT_MS: env.GEO_API_TIMEOUT_MS,
   freshnessAlertDays: env.FRESHNESS_ALERT_DAYS,
+
+  // Per-user write limits
+  userRateLimits: {
+    messagesPerMinute: env.RATE_LIMIT_MESSAGE_USER_MAX,
+    messagesPerDay: env.RATE_LIMIT_MESSAGE_USER_DAILY_MAX,
+    reviewsPerHour: env.RATE_LIMIT_REVIEW_USER_MAX,
+    disputesPerDay: env.RATE_LIMIT_DISPUTE_USER_MAX,
+    alertsPerDay: env.RATE_LIMIT_ALERT_USER_MAX,
+    bulkUploadsPerHour: env.RATE_LIMIT_BULK_UPLOAD_USER_MAX,
+    bulkPreviewsPerHour: env.RATE_LIMIT_BULK_PREVIEW_USER_MAX,
+  },
 };
 
 module.exports = config;

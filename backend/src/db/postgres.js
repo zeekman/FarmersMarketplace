@@ -15,6 +15,12 @@ const pool = new Pool({
   statement_timeout: statementTimeout,
 });
 
+// An idle connection dropped by the server (restart, failover) is emitted here. The
+// pool replaces it on demand, but without a handler the event would crash the process.
+pool.on('error', (error) => {
+  logger.error('[db] Idle PostgreSQL connection lost', { error: error.message });
+});
+
 // Log slow queries with a normalized SQL fingerprint (no parameter values) and requestId
 const originalQuery = pool.query.bind(pool);
 pool.query = async function (text, params) {

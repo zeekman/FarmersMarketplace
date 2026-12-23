@@ -10,6 +10,82 @@ const { simulateContractCall, invokeContract } = require('./stellar-contracts');
 // Stellar closes a ledger roughly every 5 seconds.
 const LEDGER_SECONDS = 5;
 
+/**
+ * Mapping of `reward-token` `TokenError` discriminants to user-facing details.
+ * Mirrors `SOROBAN_ESCROW_ERRORS` in services/escrowErrors.js.
+ */
+const REWARD_TOKEN_ERRORS = {
+  1: {
+    code: 'NOT_INITIALIZED',
+    httpStatus: 503,
+    userMessage: 'The reward token contract has not been initialized yet. Please try again later.',
+  },
+  2: {
+    code: 'ALREADY_INITIALIZED',
+    httpStatus: 409,
+    userMessage: 'The reward token contract is already initialized.',
+  },
+  3: {
+    code: 'INVALID_AMOUNT',
+    httpStatus: 400,
+    userMessage: 'The reward token amount must be a positive value.',
+  },
+  4: {
+    code: 'INSUFFICIENT_BALANCE',
+    httpStatus: 400,
+    userMessage: 'You do not have enough reward tokens for this action.',
+  },
+  5: {
+    code: 'INSUFFICIENT_ALLOWANCE',
+    httpStatus: 400,
+    userMessage: 'The reward token allowance is too low for this transfer.',
+  },
+  6: {
+    code: 'ALLOWANCE_EXPIRED',
+    httpStatus: 400,
+    userMessage: 'The reward token allowance has expired. Please approve again.',
+  },
+  7: {
+    code: 'OVERFLOW',
+    httpStatus: 500,
+    userMessage: 'A reward token amount calculation overflowed. Please contact support.',
+  },
+  8: {
+    code: 'INVALID_VESTING',
+    httpStatus: 400,
+    userMessage: 'The reward token vesting configuration is invalid.',
+  },
+  9: {
+    code: 'UNAUTHORIZED',
+    httpStatus: 403,
+    userMessage: 'You are not authorized to perform this reward token action.',
+  },
+  10: {
+    code: 'ORDER_ALREADY_REDEEMED',
+    httpStatus: 409,
+    userMessage: 'Reward tokens have already been redeemed for this order.',
+  },
+};
+
+const CONTRACT_ERROR_PATTERN = /Error\(Contract,\s*#(\d+)\)/;
+
+/**
+ * Extracts a `TokenError` discriminant from a Soroban host error string and
+ * returns the mapped entry, or `null` when the error is not a contract error
+ * or the discriminant is unknown.
+ */
+function parseRewardTokenError(error) {
+  if (error == null) return null;
+  const message =
+    typeof error === 'string'
+      ? error
+      : error.message || error.error || error.toString?.() || '';
+  const match = CONTRACT_ERROR_PATTERN.exec(message);
+  if (!match) return null;
+  const discriminant = Number(match[1]);
+  return REWARD_TOKEN_ERRORS[discriminant] || null;
+}
+
 function contractId() {
   return process.env.REWARD_TOKEN_CONTRACT_ID || null;
 }
@@ -108,6 +184,8 @@ async function reissueRedeemedTokens({ buyerPublicKey, orderId, amount }) {
 
 module.exports = {
   LEDGER_SECONDS,
+  REWARD_TOKEN_ERRORS,
+  parseRewardTokenError,
   xlmValuePerToken,
   maxRedeemableTokens,
   getRewardSummary,

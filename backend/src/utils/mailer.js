@@ -95,6 +95,16 @@ async function sendLowStockAlert({ product, farmer }) {
   });
 }
 
+async function sendBackInStockEmail({ email, name, productName }) {
+  if (!SMTP_CONFIGURED) return;
+  await transporter.sendMail({
+    from: process.env.SMTP_FROM || process.env.SMTP_USER,
+    to: email,
+    subject: `Back in stock – ${productName}`,
+    text: `Hi ${name},\n\n"${productName}" is available again on Farmers Marketplace.\n\nFarmers Marketplace`,
+  });
+}
+
 async function sendStatusUpdateEmail({ order, product, buyer, newStatus }) {
   if (!SMTP_CONFIGURED) return;
   await transporter.sendMail({
@@ -252,10 +262,7 @@ module.exports = {
   sendStatusUpdateEmail,
   sendFreshnessAlert,
   sendProductExpiredEmail,
-  sendBackInStockEmail: async () => {
-    if (!SMTP_CONFIGURED) return;
-    // Placeholder for back in stock email
-  },
+  sendBackInStockEmail,
   sendReturnEmail,
   sendContractAlert,
   sendAuctionWinnerEmail,

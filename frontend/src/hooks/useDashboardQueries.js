@@ -234,3 +234,54 @@ export function useInvalidateSalesOnSSE() {
     qc.invalidateQueries({ queryKey: queryKeys.sales.all });
   };
 }
+
+/**
+ * Apply an SSE order event directly to the cached sales pages.
+ * Updates the cache with queryClient.setQueryData instead of local state.
+ */
+export function useApplyOrderSSEEvent() {
+  const qc = useQueryClient();
+
+  return (event) => {
+    if (!event?.order) return;
+    const { order } = event;
+
+    qc.setQueriesData({ queryKey: queryKeys.sales.all }, (old) => {
+      if (!old?.data) return old;
+      const list = Array.isArray(old.data) ? old.data : old.data.orders;
+      if (!Array.isArray(list)) return old;
+      const exists = list.some((o) => o.id === order.id);
+      const nextList = exists
+        ? list.map((o) => (o.id === order.id ? { ...o, ...order } : o))
+        : [order, ...list];
+      return Array.isArray(old.data)
+        ? { ...old, data: nextList }
+        : { ...old, data: { ...old.data, orders: nextList } };
+    });
+  };
+}
+
+/**
+ * Apply an SSE stock event directly to the cached products.
+ * Updates the cache with queryClient.setQueryData instead of local state.
+ */
+export function useApplyStockSSEEvent() {
+  const qc = useQueryClient();
+
+  return (event) => {
+    if (!event?.productId) return;
+    const { productId, quantity } = event;
+
+    qc.setQueryData(queryKeys.products.mine, (old) => {
+      if (!old?.data) return old;
+      return {
+        ...old,
+        data: old.data.map((p) =>
+          p.id === productId
+            ? { ...p, quantity: quantity ?? p.quantity }
+            : p
+        ),
+      };
+    });
+  };
+}

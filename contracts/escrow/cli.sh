@@ -15,6 +15,9 @@
 #     export ORDER_ID=$(date +%s)             # any unused u64; must be unique per run
 #     ./contracts/escrow/cli.sh smoke-test
 #
+# Note: the legacy `contract/` tree has been consolidated into the `contracts/`
+# workspace (#1815). Always invoke this script from `contracts/escrow/cli.sh`.
+#
 #   The smoke test builds the contract, deploys a fresh instance to testnet, funds
 #   the source account via Friendbot if needed, deposits 0.5 XLM, releases it, then
 #   polls Soroban RPC (fronted by Horizon on testnet) for the resulting "release"
@@ -84,6 +87,7 @@ case "${1:-help}" in
     ;;
 
   deploy)
+    # Builds and deploys the escrow WASM from the `contracts/` workspace.
     stellar contract build
     stellar contract deploy \
       --wasm target/wasm32-unknown-unknown/release/soroban_escrow.wasm \
@@ -179,7 +183,7 @@ case "${1:-help}" in
     ;;
 
   help|*)
-    echo "Usage: ./cli.sh <subcommand>"
+    echo "Usage: ./contracts/escrow/cli.sh <subcommand>"
     echo ""
     echo "Subcommands:"
     echo "  build                                                — compile the wasm"

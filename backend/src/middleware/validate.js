@@ -202,6 +202,11 @@ module.exports = {
           .int()
           .positive('bundle_id must be a positive integer')
           .optional(),
+        reward_tokens: z.coerce
+          .number()
+          .int()
+          .nonnegative('reward_tokens must be a non-negative integer')
+          .optional(),
       })
       .refine(
         (data) => {
