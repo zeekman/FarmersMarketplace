@@ -10,12 +10,21 @@ const RANGES = [
   { label: 'All', value: 'all' },
 ];
 
+const RTL_LOCALES = ['ar', 'he', 'fa', 'ur'];
+
+function isRtlLocale(locale) {
+  if (!locale) return false;
+  const base = String(locale).toLowerCase().split('-')[0];
+  return RTL_LOCALES.includes(base);
+}
+
 export default function PriceHistoryChart({ productId, data: initialData, locale }) {
   const [range, setRange] = useState('30d');
   const [data, setData] = useState(initialData ?? null);
   const [loading, setLoading] = useState(false);
 
   const activeLocale = locale || (typeof navigator !== 'undefined' ? navigator.language : 'en');
+  const isRtl = isRtlLocale(activeLocale);
 
   useEffect(() => {
     if (!productId) return;
@@ -63,10 +72,23 @@ export default function PriceHistoryChart({ productId, data: initialData, locale
         <div style={{ fontSize: 13, color: '#aaa', height: 160, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>Loading…</div>
       ) : (
         <ResponsiveContainer width="100%" height={160}>
-          <LineChart data={formatted} margin={{ top: 4, right: 8, left: -16, bottom: 0 }}>
+          <LineChart
+            data={formatted}
+            margin={isRtl ? { top: 4, right: -16, left: 8, bottom: 0 } : { top: 4, right: 8, left: -16, bottom: 0 }}
+          >
             <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
-            <XAxis dataKey="date" tick={{ fontSize: 11 }} />
-            <YAxis tick={{ fontSize: 11 }} unit=" XLM" />
+            <XAxis
+              dataKey="date"
+              tick={{ fontSize: 11 }}
+              reversed={isRtl}
+              orientation={isRtl ? 'bottom' : 'bottom'}
+            />
+            <YAxis
+              tick={{ fontSize: 11 }}
+              unit=" XLM"
+              orientation={isRtl ? 'right' : 'left'}
+              mirror={isRtl}
+            />
             <Tooltip formatter={v => [`${v} XLM`, 'Price']} />
             <Line type="monotone" dataKey="price" stroke="#2d6a4f" strokeWidth={2} dot={{ r: 3 }} />
           </LineChart>
