@@ -276,9 +276,10 @@ describe('GET /api/products — cache role isolation (#388)', () => {
     quantity: 100,
     farmer_name: 'Joe',
     low_stock_threshold: 5,
+    farmer_id: FARMER_ID,
   };
 
-  it('farmer response includes low_stock_threshold', async () => {
+  it('owning farmer response includes low_stock_threshold', async () => {
     mockDb.query
       .mockResolvedValueOnce({ rows: [{ count: '1' }], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [productRow], rowCount: 1 });

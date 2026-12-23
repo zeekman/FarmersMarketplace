@@ -73,6 +73,13 @@ describe('TwoFactorAuth', () => {
     render(<TwoFactorAuth />);
     const disableBtn = await screen.findByRole('button', { name: /disable 2fa/i });
 
+    // Both the password and a code are needed first
+    expect(disableBtn).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'Secure1pass' } });
+    expect(disableBtn).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/authenticator or backup code/i), { target: { value: '123456' } });
+    expect(disableBtn).toBeEnabled();
+
     // Cancel keeps 2FA enabled
     fireEvent.click(disableBtn);
     let dialog = await screen.findByRole('alertdialog', { name: /disable two-factor authentication/i });
@@ -93,6 +100,7 @@ describe('TwoFactorAuth', () => {
     dialog = await screen.findByRole('alertdialog');
     fireEvent.click(within(dialog).getByRole('button', { name: /disable 2fa/i }));
     await waitFor(() => expect(api.disable2FA).toHaveBeenCalledTimes(1));
+    expect(api.disable2FA).toHaveBeenCalledWith({ code: '123456', password: 'Secure1pass' });
     expect(screen.getByText(/2fa disabled/i)).toBeInTheDocument();
     expect(nativeConfirm).not.toHaveBeenCalled();
     nativeConfirm.mockRestore();

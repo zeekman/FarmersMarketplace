@@ -242,12 +242,85 @@ const ORDER_SCOPED_ACTIONS = new Set([
   'stream_cancelled',
 ]);
 
+/**
+ * Detects an upgrade_proposed event regardless of whether the contract emits
+ * topics as (symbol "upgrade_proposed",) or (symbol "escrow", symbol "upgrade_proposed").
+ * Returns the action name when matched, otherwise null.
+ */
+function detectUpgradeProposal(topics) {
+  const normalized = (topics || []).map((t) => String(t));
+  if (normalized.includes('upgrade_proposed')) return 'upgrade_proposed';
+  return null;
+}
+
+/**
+ * Extracts the proposed wasm hash and ETA from an upgrade_proposed event's
+ * data payload. The payload may be an object ({ hash, eta }) or a positional
+ * array ([hash, eta]).
+ */
+function extractUpgradeProposalDetails(data) {
+  if (data == null) return { hash: null, eta: null };
+  if (Array.isArray(data)) {
+    return { hash: data[0] != null ? String(data[0]) : null, eta: data[1] != null ? String(data[1]) : null };
+  }
+  if (typeof data === 'object') {
+    const hash = data.hash != null ? String(data.hash) : (data.wasm_hash != null ? String(data.wasm_hash) : null);
+    const eta = data.eta != null ? String(data.eta) : (data.execute_after != null ? String(data.execute_after) : null);
+    return { hash, eta };
+  }
+  return { hash: String(data), eta: null };
+}
+
+async function handleUpgradeProposed(contractId, topics, data, txHash) {
+  const { hash, eta } = extractUpgradeProposalDetails(data);
+  const message = `Upgrade proposed for contract ${contractId}: wasm hash ${hash || 'unknown'}, ETA ${eta || 'unknown'}`;
+
+  logger.warn(`[ContractMonitor] ${message}`);
+
+  // Record the alert for the admin dashboard (non-fatal)
+  try {
+    await db.query(
+      `INSERT INTO contract_alerts (contract_id, alert_type, severity, message) VALUES ($1, $2, $3, $4)`,
+      [contractId, 'upgrade_proposed', 'warning', message]
+    );
+  } catch (err) {
+    logger.warn('[ContractMonitor] Could not record upgrade_proposed alert:', err.message);
+  }
+
+  // Notify admins via email (non-fatal)
+  try {
+    const { rows: admins } = await db.query(`SELECT email FROM users WHERE role = 'admin'`);
+    if (admins.length > 0) {
+      const { sendContractAlert } = require('../utils/mailer');
+      for (const admin of admins) {
+        await sendContractAlert({
+          to: admin.email,
+          alert: { alert_type: 'upgrade_proposed', contract_id: contractId, message, hash, eta },
+        }).catch((e) => logger.warn('[ContractMonitor] upgrade_proposed admin alert failed (non-fatal):', e.message));
+      }
+    }
+  } catch (err) {
+    logger.warn('[ContractMonitor] upgrade_proposed admin lookup failed (non-fatal):', err.message);
+  }
+
+  await storeInvocation({ contractId, method: 'upgrade_proposed', args: data, txHash, invocationIndex: 0, success: true, error: null });
+}
+
 async function dispatchEvent(contractId, ev) {
   const topics = ev.topics || [];
+  const txHash = ev.id || null;
+
+  // Upgrade proposals may be emitted with topics (symbol "upgrade_proposed",)
+  // or (symbol "escrow", symbol "upgrade_proposed"). Handle them before the
+  // canonical escrow action routing so existing order-scoped dispatch is
+  // untouched.
+  if (detectUpgradeProposal(topics)) {
+    return handleUpgradeProposed(contractId, topics, ev.data, txHash);
+  }
+
   // Canonical escrow events use topic[0] = 'escrow', topic[1] = action.
   if (String(topics[0]) !== 'escrow') return;
   const action = String(topics[1] || '');
-  const txHash = ev.id || null;
 
   // Only the canonical, order-scoped actions are processed here. Legacy
   // duplicate/string-topic variants are intentionally ignored so a single
@@ -321,7 +394,7 @@ module.exports = {
   startContractMonitor,
   runMonitoringJob,
   // exported for testing
-  _handlers: { handleDeposit, handleRelease, handleRefund, handleDispute, dispatchEvent },
+  _handlers: { handleDeposit, handleRelease, handleRefund, handleDispute, handleUpgradeProposed, dispatchEvent },
   _cursor: { getLastLedger, saveLastLedger },
   // Re-export audit functions from contractAudit module
   ...require('../utils/contractAudit'),

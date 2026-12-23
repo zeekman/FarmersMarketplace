@@ -344,12 +344,41 @@ All variables are set in `/var/www/farmers-marketplace/backend/.env`.
 |---|---|---|
 | `REDIS_URL` | `redis://localhost:6379` | Leave unset to disable caching |
 
+### Realtime / SSE (Optional)
+
+Order status, stock and message streams are Server-Sent Events. Each instance holds its own open connections, and a shared bus carries updates between instances.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `REALTIME_BACKEND` | `redis` if `REDIS_URL` is set, otherwise `memory` | `memory`, `redis` or `pg` (see below) |
+| `SSE_MAX_CONNECTIONS_PER_USER` | `5` | Concurrent streams per signed-in user, counted per instance across order and message streams. Opening another closes the user's oldest. The public stock stream is anonymous and is not capped |
+
+| `REALTIME_BACKEND` | Requires | Use when |
+|---|---|---|
+| `memory` | — | Running a single instance. Updates do not reach other processes |
+| `redis` | `REDIS_URL` | Running several instances with Redis available |
+| `pg` | `DATABASE_URL` | Running several instances without Redis. Uses `LISTEN`/`NOTIFY` and one extra connection per instance. `DATABASE_URL` must not go through a transaction-mode pooler such as PgBouncer, which does not support `LISTEN` |
+
+Set `redis` or `pg` on **every** process before raising `instances` in `ecosystem.config.js`, including a separate `RUN_JOBS=true` process, because jobs also change order status. The backend refuses to start if the selected backend's URL is missing.
+
+Delivery is best-effort: if the bus is down, clients on the instance that made the change still get the update, but clients on other instances miss it and see the new state on their next fetch.
+
 ### Rate Limiting (Optional)
 
 | Variable | Default | Notes |
 |---|---|---|
 | `RATE_LIMIT_AUTH_MAX` | `10` | Max auth requests per window |
 | `RATE_LIMIT_GENERAL_MAX` | `100` | Max general requests per window |
+| `RATE_LIMIT_MESSAGE_USER_MAX` | `30` | Messages per user per minute |
+| `RATE_LIMIT_MESSAGE_USER_DAILY_MAX` | `200` | Messages per user per day |
+| `RATE_LIMIT_REVIEW_USER_MAX` | `10` | Reviews per user per hour |
+| `RATE_LIMIT_DISPUTE_USER_MAX` | `5` | Disputes per user per day, across `POST /disputes` and `POST /orders/:id/dispute` |
+| `RATE_LIMIT_ALERT_USER_MAX` | `50` | Back-in-stock alerts per user per day |
+| `RATE_LIMIT_BULK_UPLOAD_USER_MAX` | `5` | Bulk product imports per user per hour, across `/products/import` and `/products/bulk` |
+| `RATE_LIMIT_BULK_PREVIEW_USER_MAX` | `30` | Bulk import previews (`?dry_run=true`) per user per hour |
+
+Per-user limits do not apply to admins. They are shared across instances when
+`REDIS_URL` is set; otherwise each process counts separately.
 
 ### Logging (Optional)
 

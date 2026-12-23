@@ -120,7 +120,7 @@ describe('POST /api/products/:id/restock compatibility alias', () => {
       expect.arrayContaining([
         expect.stringContaining('SELECT * FROM products'),
         expect.stringContaining('UPDATE products SET quantity'),
-        expect.stringContaining('SELECT u.email, u.name FROM stock_alerts'),
+        expect.stringContaining('SELECT user_id FROM stock_alerts'),
       ])
     );
   });

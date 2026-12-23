@@ -49,7 +49,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             contracts/target
-          key: ${{ runner.os }}-cargo-escrow-${{ hashFiles('contracts/**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-escrow-${{ hashFiles('contracts/Cargo.lock', 'contracts/**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-escrow-
 
@@ -68,6 +68,8 @@ jobs:
 
       # Acceptance: deploy, smoke test (deposit 1 XLM -> release), and verify on
       # Horizon. The job (and therefore the CI run) fails if any step fails.
+      # The legacy `contract/` tree was consolidated into the `contracts/`
+      # workspace (#1815); all builds and deploys target `contracts/` only.
       - name: Deploy all contracts (contracts/scripts/deploy.sh)
         env:
           STELLAR_SECRET_KEY: ${{ secrets.STELLAR_CI_SECRET_KEY }}
@@ -87,6 +89,8 @@ jobs:
           STELLAR_SECRET_KEY: ${{ secrets.STELLAR_CI_SECRET_KEY }}
         run: |
           set -euo pipefail
+          # Escrow contract lives in contracts/escrow (consolidated workspace).
+          test -d contracts/escrow
           ACCOUNT_PK="$(stellar keys public-key --secret-key "$STELLAR_SECRET_KEY")"
           XLM_SAC="$(stellar contract id asset --asset native --network "$STELLAR_NETWORK")"
           CONTRACT_ID="$(python3 -c 'import json,sys; print(next(e["id"] for e in json.load(open(sys.argv[1])) if e["contract"]=="escrow"))' "deployments/$STELLAR_NETWORK.json")"

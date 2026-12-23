@@ -690,5 +690,6 @@ export const api = {
   // Second factor at login: exchanges the mfa_token from POST /auth/login for a session.
   verifyLogin2FA: (body) => request('/auth/2fa/verify-login', { method: 'POST', body }),
   get2FAStatus: () => request('/auth/2fa/status'),
-  disable2FA: () => request('/auth/2fa/disable', { method: 'POST' }),
+  // body: { code, password } — code is a TOTP or an unused recovery code.
+  disable2FA: (body) => request('/auth/2fa/disable', { method: 'POST', body }),
 };
