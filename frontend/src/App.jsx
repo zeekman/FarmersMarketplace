@@ -121,6 +121,13 @@ function PrivateRoute({ children, role }) {
   return children;
 }
 
+function RoleMismatch({ role }) {
+  useEffect(() => {
+    showToast(`This page is for ${role}s only`, 'error');
+  }, [role]);
+  return <Navigate to="/" replace />;
+}
+
 function Home() {
   const { user, loading } = useAuth();
   if (loading) return <PageLoader />;
