@@ -571,7 +571,12 @@
     "routeBody": "The rest of the site still works. Try again, or head back to the home page.",
     "tryAgain": "Try again",
     "goHome": "Go home",
-    "widgetBody": "This section couldn't load."
+    "widgetBody": "This section couldn't load.",
+    "newVersionTitle": "New version available",
+    "newVersionBody": "This page has been updated since you loaded it. Refresh to get the latest version.",
+    "newVersionReloading": "Reloading to pick up the new version…",
+    "refresh": "Refresh",
+    "referenceId": "Support reference: {{id}}"
   },
   "common": {
     "loading": "Loading...",
