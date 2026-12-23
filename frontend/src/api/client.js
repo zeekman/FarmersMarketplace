@@ -470,6 +470,8 @@ export const api = {
   getUnreadNotificationCount: () => request('/notifications/unread-count'),
   markNotificationRead: (id) => request(`/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }),
   markAllNotificationsRead: () => request('/notifications/read-all', { method: 'POST' }),
+  getNotificationPreferences: () => request('/notifications/preferences'),
+  updateNotificationPreferences: (body) => request('/notifications/preferences', { method: 'PUT', body }),
   getUnreadMessageCount: (options) => request('/messages/unread-count', options),
 
   getFarmer: (id) => request(`/farmers/${id}`),

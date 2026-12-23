@@ -23,6 +23,7 @@ export const queryKeys = {
   // Bell and /notifications both read the count from this key so they can't diverge.
   notificationCount: ['notificationCount'],
   notificationList: (unread) => ['notificationList', { unread: Boolean(unread) }],
+  notificationPreferences: ['notificationPreferences'],
   orders: ['orders'],
   products: {
     all: ['products'],
