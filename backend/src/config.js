@@ -3,25 +3,34 @@ require('dotenv').config();
 require('./utils/deploymentRegistry').applyDeploymentFallback(process.env);
 const { z, ZodError } = require('zod');
 
+// Values shipped in backend/.env.example that must never be used in production.
+const EXAMPLE_SECRETS = new Set([
+  'your-super-secret-jwt-key-change-in-production',
+  'your-refresh-token-secret-change-in-production',
+  'your-encryption-secret-change-in-production',
+  'change-me',
+  'changeme',
+  'secret',
+]);
+
+const isWeakSecret = (value) =>
+  typeof value !== 'string' ||
+  Buffer.byteLength(value, 'utf8') < 32 ||
+  EXAMPLE_SECRETS.has(value.trim());
+
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
 
   // Auth — required
-  JWT_SECRET: z.string().min(1, 'JWT_SECRET is required').superRefine((secret, ctx) => {
-    if (process.env.NODE_ENV === 'production' && Buffer.byteLength(secret, 'utf8') < 32) {
-      ctx.addIssue({
-        code: 'custom',
-        message: 'JWT_SECRET must be at least 32 bytes in production',
-      });
-    }
-  }),
+  JWT_SECRET: z.string().min(1, 'JWT_SECRET is required'),
   REFRESH_TOKEN_SECRET: z.string().optional(),
 
   // Stellar
-  STELLAR_NETWORK: z.enum(['testnet', 'mainnet']).default('testnet'),
+  STELLAR_NETWORK: z.enum(['testnet', 'futurenet', 'mainnet']).default('testnet'),
   STELLAR_MAINNET_CONFIRMED: z.string().optional(),
   STELLAR_HORIZON_URL: z.string().url().optional().or(z.literal('').transform(() => undefined)),
+  STELLAR_FRIENDBOT_ENABLED: z.enum(['true', 'false']).default('true'),
 
   // Database / cache
   DATABASE_URL: z.string().optional(),
@@ -113,6 +122,12 @@ const EnvSchema = z.object({
 
   // Freshness alerts
   FRESHNESS_ALERT_DAYS: z.coerce.number().int().positive().default(3),
+
+  // Background jobs
+  RUN_JOBS: z.enum(['true', 'false']).default('false'),
+
+  // Swagger UI
+  SWAGGER_ENABLED: z.enum(['true', 'false']).default('true'),
 }).superRefine((data, ctx) => {
   const realtimeRequires = { redis: 'REDIS_URL', pg: 'DATABASE_URL' }[data.REALTIME_BACKEND];
   if (realtimeRequires && !data[realtimeRequires]) {
@@ -123,6 +138,15 @@ const EnvSchema = z.object({
     });
   }
   if (data.NODE_ENV !== 'production') return;
+
+  if (isWeakSecret(data.JWT_SECRET)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['JWT_SECRET'],
+      message: 'JWT_SECRET must be at least 32 bytes and not a default/example value in production',
+    });
+  }
+
   if (!data.REFRESH_TOKEN_SECRET) {
     ctx.addIssue({
       code: 'custom',
@@ -134,6 +158,36 @@ const EnvSchema = z.object({
       code: 'custom',
       path: ['REFRESH_TOKEN_SECRET'],
       message: 'REFRESH_TOKEN_SECRET must differ from JWT_SECRET in production',
+    });
+  } else if (isWeakSecret(data.REFRESH_TOKEN_SECRET)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['REFRESH_TOKEN_SECRET'],
+      message: 'REFRESH_TOKEN_SECRET must be at least 32 bytes and not a default/example value in production',
+    });
+  }
+
+  if (data.ENCRYPTION_SECRET && isWeakSecret(data.ENCRYPTION_SECRET)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['ENCRYPTION_SECRET'],
+      message: 'ENCRYPTION_SECRET must be at least 32 bytes and not a default/example value in production',
+    });
+  }
+
+  if (data.STELLAR_NETWORK === 'mainnet' && data.STELLAR_FRIENDBOT_ENABLED === 'true') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['STELLAR_FRIENDBOT_ENABLED'],
+      message: 'Friendbot funding must be disabled on mainnet',
+    });
+  }
+
+  if (data.SWAGGER_ENABLED === 'true') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['SWAGGER_ENABLED'],
+      message: 'Swagger UI must not be exposed in production',
     });
   }
 });
@@ -162,6 +216,7 @@ const config = {
   // Stellar / Soroban
   stellarNetwork: env.STELLAR_NETWORK,
   stellarHorizonUrl: env.STELLAR_HORIZON_URL || null,
+  stellarFriendbotEnabled: env.STELLAR_FRIENDBOT_ENABLED === 'true',
   platformFeePercent: env.PLATFORM_FEE_PERCENT ?? 0,
   enableLegacyEscrowAbi: env.ENABLE_LEGACY_ESCROW_ABI === 'true',
   platformWalletPublicKey: env.PLATFORM_WALLET_PUBLIC_KEY || null,
@@ -195,6 +250,9 @@ const config = {
   GEO_API_TIMEOUT_MS: env.GEO_API_TIMEOUT_MS,
   freshnessAlertDays: env.FRESHNESS_ALERT_DAYS,
 
+  // Background jobs / Swagger
+  runJobs: env.RUN_JOBS === 'true',
+  swaggerEnabled: env.SWAGGER_ENABLED === 'true',
   // Per-user write limits
   userRateLimits: {
     messagesPerMinute: env.RATE_LIMIT_MESSAGE_USER_MAX,
