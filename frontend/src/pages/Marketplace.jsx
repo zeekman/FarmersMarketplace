@@ -459,7 +459,7 @@ export default function Marketplace() {
       retry: false,
     });
     if (f.search && f.search.trim()) {
-      res = await cached(() => api.searchProducts(f.search.trim()));
+      res = await cached(() => api.searchProducts(f.search.trim(), i18n?.language));
       data = res.data ?? res;
       totalPages = 1;
     } else {

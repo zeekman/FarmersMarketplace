@@ -5,7 +5,7 @@ const router = require('express').Router();
 const db = require('../db/schema');
 const auth = require('../middleware/auth');
 const { err } = require('../middleware/error');
-const { getRewardSummary, maxRedeemableTokens } = require('../utils/rewardTokens');
+const { getRewardSummary, maxRedeemableTokens, getTotalSupply } = require('../utils/rewardTokens');
 
 const EARNING_STATUSES = ['paid', 'processing', 'shipped', 'delivered'];
 
@@ -16,8 +16,10 @@ router.get('/', auth, async (req, res) => {
   if (!publicKey) return err(res, 404, 'No wallet found for this account', 'no_wallet');
 
   let summary;
+  let totalSupply;
   try {
     summary = await getRewardSummary(publicKey);
+    if (summary.configured) totalSupply = await getTotalSupply();
   } catch (e) {
     return err(res, 502, `Failed to read reward token contract: ${e.message}`, 'rpc_error');
   }
@@ -61,7 +63,7 @@ router.get('/', auth, async (req, res) => {
     ? maxRedeemableTokens({ vested: summary.vested, maxRedemptionBps: summary.maxRedemptionBps, orderTotal, xlmPerToken: summary.xlmPerToken })
     : null;
 
-  res.json({ success: true, data: { ...summary, nextVestingAt, maxRedeemable, history } });
+  res.json({ success: true, data: { ...summary, totalSupply, nextVestingAt, maxRedeemable, history } });
 });
 
 module.exports = router;

@@ -230,4 +230,5 @@ module.exports = {
   getStats,
   close,
   client,
+  close,
 };

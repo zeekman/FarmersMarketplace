@@ -32,6 +32,7 @@ CONTRACTS=(
   "escrow|contracts|soroban-escrow|soroban_escrow"
   "creator-earnings|contracts|creator-earnings|creator_earnings"
   "reward-token|contracts|reward-token|reward_token"
+  "carbon-offset|contracts|carbon-offset|carbon_offset"
 )
 
 # Print `--key value` init args for a contract from the TOML config.
@@ -126,6 +127,9 @@ if [ -n "${FRESH[reward-token]:-}" ]; then
   mapfile -t args < <(init_args reward-token)
   invoke "${IDS[reward-token]}" initialize "${args[@]}" --minter "${IDS[escrow]}"
 fi
+if [ -n "${FRESH[carbon-offset]:-}" ]; then
+  mapfile -t args < <(init_args carbon-offset); invoke "${IDS[carbon-offset]}" initialize "${args[@]}"
+fi
 
 # Wiring (CT-16): escrow mints rewards and is the creator-earnings authorised caller.
 if [ ${#FRESH[@]} -gt 0 ]; then
@@ -145,6 +149,8 @@ expect "escrow.reward_token" "$(jget reward_token <<<"$esc")" "${IDS[reward-toke
 ce="$(view "${IDS[creator-earnings]}" get_config)"
 expect "creator-earnings.admin" "$(jget admin <<<"$ce")" "$(toml_get creator-earnings platform)"
 expect "creator-earnings.authorized_caller" "$(jget authorized_caller <<<"$ce")" "${IDS[escrow]}"
+co="$(view "${IDS[carbon-offset]}" get_config)"
+expect "carbon-offset.admin" "$(jget admin <<<"$co")" "$(toml_get carbon-offset admin)"
 
 for name in "${!FRESH[@]}"; do
   registry_put "$name" "${IDS[$name]}" "${HASHES[$name]}" "${SDKS[$name]}" "$GIT_SHA"
