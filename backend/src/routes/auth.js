@@ -22,7 +22,8 @@ const { createPerIpRateLimiter } = require('../middleware/rateLimitPerUser');
 const { csrfTokenHandler, generateCsrfToken } = require('../middleware/csrf');
 const { encrypt } = require('../utils/crypto');
 const { issueVerificationToken } = require('../services/emailVerificationService');
-const { sendVerificationEmail } = require('../services/emailService');
+const { sendVerificationEmail, sendAllSessionsRevokedEmail } = require('../services/emailService');
+const { writeAuditLog } = require('../utils/auditLog');
 
 const loginRateLimit = createPerIpRateLimiter(
   parseInt(process.env.RATE_LIMIT_LOGIN_MAX || '5', 10),

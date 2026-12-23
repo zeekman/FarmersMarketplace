@@ -30,4 +30,17 @@ async function sendPasswordResetEmail(email, token) {
   );
 }
 
-module.exports = { sendVerificationEmail, sendPasswordResetEmail };
+async function sendAllSessionsRevokedEmail(email) {
+  if (!smtpConfigured()) return;
+  return sendWithRetry(
+    {
+      from: process.env.SMTP_FROM || process.env.SMTP_USER,
+      to: email,
+      subject: "We signed you out of all devices",
+      text: "We signed you out of all devices because a refresh token was reused. If this wasn't you, please reset your password immediately.",
+    },
+    "all_sessions_revoked"
+  );
+}
+
+module.exports = { sendVerificationEmail, sendPasswordResetEmail, sendAllSessionsRevokedEmail };
