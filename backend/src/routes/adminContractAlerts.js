@@ -18,11 +18,16 @@ const { err } = require('../middleware/error');
 router.get('/', auth, requireAdmin, async (req, res) => {
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 100));
   const params = [];
-  let where = '';
+  const conditions = [];
   if (req.query.acknowledged === 'true' || req.query.acknowledged === 'false') {
     params.push(req.query.acknowledged === 'true' ? 1 : 0);
-    where = `WHERE acknowledged = $${params.length}`;
+    conditions.push(`acknowledged = $${params.length}`);
   }
+  if (typeof req.query.alert_type === 'string' && req.query.alert_type.trim() !== '') {
+    params.push(req.query.alert_type.trim());
+    conditions.push(`alert_type = $${params.length}`);
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   params.push(limit);
 
   const { rows } = await db.query(

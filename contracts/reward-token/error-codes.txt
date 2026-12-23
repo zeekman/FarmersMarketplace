@@ -1,0 +1,10 @@
+1 NotInitialized
+2 AlreadyInitialized
+3 InvalidAmount
+4 InsufficientBalance
+5 InsufficientAllowance
+6 AllowanceExpired
+7 Overflow
+8 InvalidVesting
+9 InvalidRecipient
+10 Unauthorized

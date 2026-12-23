@@ -7,6 +7,10 @@
  * POST /api/cooperatives/:id/transactions      — initiate a pending transaction
  * POST /api/transactions/:id/sign              — member signs a pending transaction
  * GET  /api/cooperatives/:id/pending           — list pending transactions
+ *
+ * All on-chain cooperative release flows go through the escrow contract's
+ * per-cooperative `set_coop` / `multisig_release` entry points (ADR-0001).
+ * The deprecated standalone `contracts/cooperative` crate has been removed.
  */
 
 const router = require('express').Router();

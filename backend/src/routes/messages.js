@@ -6,13 +6,9 @@ const { issueStreamTicket } = require('../middleware/sseAuth');
 const { err } = require('../middleware/error');
 const { sanitizeText } = require('../utils/sanitize');
 const realtime = require('../utils/realtime');
-const createPerUserRateLimiter = require('../middleware/rateLimitPerUser');
+const { messagePerMinuteLimit, messagePerDayLimit } = require('../middleware/userRateLimits');
 const { parsePagination, sendPaginated } = require('../utils/pagination');
 const sse = require('../utils/sse');
-
-// BE-38: Message rate limits (30 messages/min, 200/day)
-const messageRateLimitPerMinute = createPerUserRateLimiter(30, 60 * 1000);
-const messageRateLimitPerDay = createPerUserRateLimiter(200, 24 * 60 * 60 * 1000);
 
 // SSE client registry: userId -> Set of response objects (local to this process)
 const sseClients = new Map();
@@ -36,7 +32,7 @@ realtime.subscribe('messages', (event, data) => {
 });
 
 // POST /api/messages — send a message
-router.post('/', auth, messageRateLimitPerMinute, messageRateLimitPerDay, async (req, res) => {
+router.post('/', auth, messagePerMinuteLimit, messagePerDayLimit, async (req, res) => {
   const { receiver_id, product_id, content } = req.body;
   const sender_id = req.user.id;
 
@@ -174,7 +170,7 @@ router.get('/events', sseAuth, (req, res) => {
 
   if (!sseClients.has(userId)) sseClients.set(userId, new Set());
   sseClients.get(userId).add(res);
-  const unregisterSse = sse.register(res);
+  const unregisterSse = sse.register(res, userId);
 
   const heartbeat = setInterval(() => {
     try {

@@ -235,12 +235,15 @@ describe('POST /api/auth/2fa/login', () => {
 describe('POST /api/auth/2fa/disable', () => {
   it('rejects disabling 2FA without a code', async () => {
     const token = jwt.sign({ id: 1, role: 'buyer' }, SECRET, { expiresIn: '15m' });
+    // auth middleware: SELECT active, banned_at
+    mockQuery.mockResolvedValueOnce({ rows: [{ active: 1, banned_at: null }], rowCount: 1 });
 
     const res = await request(app)
       .post('/api/auth/2fa/disable')
       .set('Authorization', `Bearer ${token}`)
       .send({ password: VALID_PASSWORD });
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe('invalid_2fa_code');
   });
 });
 

@@ -227,6 +227,8 @@ Per-user and per-IP rate limits (`backend/src/middleware/rateLimitPerUser.js`) u
 
 The in-memory fallback is fine for local dev and single-process deployments, but it is **not suitable for long-running, high-cardinality production traffic** — set `REDIS_URL` for those deployments so limiter state is bounded and shared across processes.
 
+Messages, reviews, disputes, back-in-stock alerts and bulk product imports each have a per-user limit (admins are exempt). A request over the limit gets a `429` with code `rate_limit_exceeded` and a `Retry-After` header. Defaults and the environment variables that change them are listed in [docs/deployment.md](docs/deployment.md#rate-limiting-optional).
+
 ## Soroban Contract Layout
 
 The repository currently maintains two Soroban contract layouts. They are
@@ -329,7 +331,44 @@ is in [`docs/escrow-migration-runbook.md`](docs/escrow-migration-runbook.md).
 Preview and migration calls are limited to 20 IDs; split larger migrations into
 separately previewed, retryable batches.
 
+### Shared contract constants (`contracts/fm-math/`)
+
+`contracts/fm-math/` is the single source of truth for constants shared by the
+workspace contracts:
+
+- `MAX_FEE_BPS = 500` (5%) — the platform fee ceiling. Both `soroban-escrow`
+  (`initialize`) and `creator-earnings` (`credit` / `batch_credit`) import it and
+  reject any `fee_bps` above it with `InvalidFeeBps`. `creator-earnings` applies
+  the cap as defence in depth even though the authorized caller (escrow) is
+  trusted.
+- `TTL_MIN` / `TTL_MAX` — the ledger TTL bump thresholds used by every
+  read-modify-write of persistent storage in both crates.
+
+### Creator earnings TTL policy and keeper
+
+`contracts/creator-earnings/` stores `DataKey::Balance` and
+`DataKey::LifetimeEarned` in `persistent()` storage. Every read-modify-write of
+those keys extends their TTL using the shared `TTL_MIN` / `TTL_MAX` constants,
+and every state-changing entrypoint (`credit`, `batch_credit`, `claim`,
+`set_paused`, and the admin functions) extends the instance storage TTL.
+
+Persistent entries are only bumped when the contract is touched. A creator who
+does not claim for a long time can therefore have their balance archived once
+its TTL runs out; after archival, reads fall back to `0` and a new `credit`
+would overwrite the archived balance instead of adding to it. Operators must
+run an off-chain **keeper** that periodically bumps the TTL of active creator
+entries before they expire — the same pattern as the backend `escrowTtlKeeper`
+job for escrow entries. The keeper should:
+
+- enumerate creator addresses with non-zero balances (from the backend index or
+  contract events),
+- submit a lightweight transaction per creator (or batched where supported)
+  well before `TTL_MIN` ledgers elapse, so the entry is bumped to `TTL_MAX`,
+- alert if a bump fails, since an archived entry requires a restore operation
+  before funds are visible again.
+
 ### Escrow batch resource budget
+=======
 
 `contracts/escrow/src/lib.rs` keeps `MAX_BATCH_RELEASE` at `20`. The unit test
 `max_batch_deposit_and_release_resource_budget` exercises exactly 20 entries and

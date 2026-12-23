@@ -3,6 +3,7 @@ const db = require('../db/schema');
 const auth = require('../middleware/auth');
 const { err } = require('../middleware/error');
 const validate = require('../middleware/validate');
+const { reviewLimit } = require('../middleware/userRateLimits');
 const { sanitizeText } = require('../utils/sanitize');
 
 const router = express.Router();
@@ -125,7 +126,7 @@ router.delete('/:id', auth, async (req, res) => {
 });
 
 // POST /api/reviews
-router.post('/', auth, validate.review, async (req, res) => {
+router.post('/', auth, validate.review, reviewLimit, async (req, res) => {
   if (req.user.role !== 'buyer')
     return err(res, 403, 'Only buyers can submit reviews', 'forbidden');
 
