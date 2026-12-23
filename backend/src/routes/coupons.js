@@ -195,8 +195,6 @@ router.post('/', auth, async (req, res) => {
       [req.user.id, normalizedCode, discount_type, value, maxUses, maxUsesPerUser, expiresAt]
     );
     res.json({ success: true, id: rows[0].id, code: normalizedCode });
-  } catch (e) {
-    if (e.message.includes('UNIQUE') || e.code === '23505')
   } catch (error) {
     if (error.message.includes('UNIQUE') || error.code === '23505')
       return err(res, 409, 'Coupon code already exists', 'conflict');

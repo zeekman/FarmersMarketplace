@@ -1,4 +1,5 @@
 const db = require('../db/schema');
+const { broadcastOrderUpdate } = require('../utils/orderUpdates');
 
 const ALLOWED_TRANSITIONS = Object.freeze({
   pending: ['confirming', 'paid', 'failed', 'refunded'],
@@ -27,7 +28,8 @@ function invalidTransitionError(from, to) {
 }
 
 /**
- * Atomically transition an order and append an audit record.
+ * Atomically transition an order and append an audit record, then notify the buyer's
+ * open order streams once the transaction has committed.
  * `from` may be one status or a list of statuses accepted by this operation.
  */
 async function transition(orderId, from, to, meta = {}) {
@@ -38,14 +40,14 @@ async function transition(orderId, from, to, meta = {}) {
   const actor = meta.actor || meta.actorId || null;
   const reason = meta.reason || null;
 
-  return db.withTransaction(async (tx) => {
+  const order = await db.withTransaction(async (tx) => {
     const placeholders = fromStatuses.map((_, index) => `$${index + 2}`).join(', ');
     const params = [orderId, ...fromStatuses, to];
     const { rows } = await tx.query(
       `UPDATE orders
        SET status = $${fromStatuses.length + 2}
        WHERE id = $1 AND status IN (${placeholders})
-       RETURNING id, status`,
+       RETURNING id, status, buyer_id`,
       params
     );
     if (!rows[0]) {
@@ -59,6 +61,8 @@ async function transition(orderId, from, to, meta = {}) {
     );
     return rows[0];
   });
+  broadcastOrderUpdate(order?.buyer_id, orderId, to);
+  return order;
 }
 
 async function transitionFromCurrent(orderId, to, meta = {}) {
