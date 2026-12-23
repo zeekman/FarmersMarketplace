@@ -83,6 +83,47 @@ layouts; the emitted `transfer` event reports the amount actually credited to th
 recipient, and a second `transfer` event reports the fee credited to
 `fee_recipient` (see the transfer event schema above).
 
+### `set_vesting`
+
+`set_vesting(admin, recipient, total, start_ledger, cliff_ledger, end_ledger, replace)`
+configures a vesting schedule for `recipient`. The schedule is rejected with
+`TokenError::InvalidVesting` unless all of the following hold:
+
+- `total > 0`
+- `start_ledger <= cliff_ledger`
+- `cliff_ledger <= end_ledger`
+- `start_ledger < end_ledger`
+
+These rules guarantee that `vested_amount` never underflows `ledger - start_ledger`
+or divides by a zero duration (`end_ledger - start_ledger`).
+
+If `recipient` already has a schedule, `set_vesting` rejects the call with
+`TokenError::VestingAlreadySet` unless `replace` is `true`. Replacing a schedule
+**preserves the existing `claimed` progress**; only `total`, `start_ledger`,
+`cliff_ledger` and `end_ledger` are overwritten.
+
+A successful call emits the event `["vest_set", recipient]` with data
+`(total, start_ledger, cliff_ledger, end_ledger)`.
+
+## Error Codes
+
+All fallible entrypoints return `Result<_, TokenError>` (or use
+`panic_with_error!` where the SEP-41 interface requires a no-`Result` signature).
+The discriminants below match `contracts/reward-token/error-codes.txt`.
+
+| Variant | Code | Meaning |
+| --- | --- | --- |
+| `NotInitialized` | 1 | Contract has not been initialized yet |
+| `AlreadyInitialized` | 2 | Contract has already been initialized |
+| `InvalidAmount` | 3 | Amount is negative, zero where disallowed, or otherwise invalid |
+| `InsufficientBalance` | 4 | Sender balance is lower than the requested amount |
+| `InsufficientAllowance` | 5 | Spender allowance is lower than the requested amount |
+| `AllowanceExpired` | 6 | Allowance expiration ledger is in the past |
+| `Overflow` | 7 | Arithmetic overflow (e.g. fee calculation) |
+| `InvalidVesting` | 8 | Vesting schedule parameters violate the validation rules above |
+| `VestingAlreadySet` | 9 | A vesting schedule already exists and `replace` was `false` |
+| `Unauthorized` | 10 | Caller is not the admin or the required address |
+
 ## Compliance test
 
 `contracts/reward-token/src/test.rs` includes a compliance test that drives the

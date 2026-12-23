@@ -30,6 +30,21 @@
 /// The basis-point denominator: 10 000 bps == 100 %.
 pub const BPS_DENOMINATOR: u32 = 10_000;
 
+/// Maximum platform fee in basis points (5 %).
+///
+/// Shared by `soroban-escrow` and `creator-earnings` so both enforce the same
+/// ceiling on caller-supplied fee rates.
+pub const MAX_FEE_BPS: u32 = 500;
+
+/// Minimum persistent/instance storage TTL, in ledgers.
+///
+/// Shared by `soroban-escrow` and `creator-earnings` so every state-changing
+/// entrypoint bumps entries by the same floor.
+pub const TTL_MIN: u32 = 17_280;
+
+/// Maximum persistent/instance storage TTL, in ledgers.
+pub const TTL_MAX: u32 = 535_680;
+
 /// Errors returned by the fee math functions.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MathError {
@@ -172,6 +187,11 @@ mod unit_tests {
     }
 
     #[test]
+    fn shared_constants_are_sane() {
+        assert_eq!(MAX_FEE_BPS, 500);
+        assert!(MAX_FEE_BPS < BPS_DENOMINATOR);
+        assert!(TTL_MIN > 0);
+        assert!(TTL_MIN < TTL_MAX);
     fn bps_above_denominator_is_rejected() {
         assert_eq!(compute_fee(1_000, BPS_DENOMINATOR + 1), Err(MathError::InvalidBps));
         assert_eq!(split(1_000, BPS_DENOMINATOR + 1), Err(MathError::InvalidBps));

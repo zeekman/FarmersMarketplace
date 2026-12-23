@@ -5,17 +5,15 @@ use soroban_sdk::{
     BytesN, Env, IntoVal, Map, TryFromVal, Val, Vec,
 };
 use soroban_sdk::xdr::ToXdr;
-use fm_math::{compute_fee as fm_compute_fee, BPS_DENOMINATOR};
+use fm_math::{
+    compute_fee as fm_compute_fee, BPS_DENOMINATOR, MAX_FEE_BPS, TTL_MAX, TTL_MIN,
+};
 
 #[cfg(test)]
 extern crate std;
 
 mod stream;
 mod validate_id;
-
-// TTL thresholds for persistent escrow entries (~57–115 days at 5 s/ledger).
-const TTL_MIN: u32 = 100_000;
-const TTL_MAX: u32 = 200_000;
 
 /// Minimum timeout for a deposit — 1 hour in seconds. (#838)
 const MIN_TIMEOUT_SECS: u64 = 3_600;
@@ -59,18 +57,6 @@ const MAX_ESCROW_PAGE_SIZE: u32 = 100;
 /// first. (#876, #1289)
 const MAX_INDEX_ENTRIES: u32 = 1_000;
 
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
-/// Upper bound on the platform fee (500 bps = 5%), per ADR 0002. Enforced by
-/// `initialize()` / `set_fee_bps()` and re-checked whenever the stored value is read.
-const MAX_FEE_BPS: u32 = 500;
-/// first. (#876)
-
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
-/// Upper bound on the platform fee (10%), enforced by `initialize()` and re-checked
-/// whenever the stored value is read.
-const MAX_FEE_BPS: u32 = 1_000;
 /// Maximum order_ids kept per address in the buyer/farmer escrow indexes. (#1289)
 /// Each deposit rewrites the whole index vector, so read/write cost grows
 /// linearly with its length. Once full, only the oldest *settled* entry is
