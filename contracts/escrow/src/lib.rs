@@ -5,7 +5,9 @@ use soroban_sdk::{
     BytesN, Env, IntoVal, Map, TryFromVal, Val, Vec,
 };
 use soroban_sdk::xdr::ToXdr;
-use fm_math::{compute_fee as fm_compute_fee, BPS_DENOMINATOR};
+use fm_math::{
+    compute_fee as fm_compute_fee, BPS_DENOMINATOR, MAX_FEE_BPS, TTL_MAX, TTL_MIN,
+};
 
 #[cfg(test)]
 extern crate std;
@@ -63,6 +65,9 @@ const MAX_BATCH_MIGRATION: u32 = 20;
 /// Pending admin proposals expire after seven days.
 const ADMIN_PROPOSAL_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// Timelock delay for contract WASM upgrades (48 hours). (#1821)
+const UPGRADE_DELAY_SECS: u64 = 48 * 60 * 60;
+
 /// Maximum number of cooperative signer slots to prevent unbounded loop cost
 /// in multisig_release. Chosen conservatively below Soroban's per-transaction
 /// instruction budget to ensure signature verification remains efficient. (#979)
@@ -73,18 +78,6 @@ const MAX_ESCROW_PAGE_SIZE: u32 = 100;
 /// first. (#876, #1289)
 const MAX_INDEX_ENTRIES: u32 = 1_000;
 
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
-/// Upper bound on the platform fee (500 bps = 5%), per ADR 0002. Enforced by
-/// `initialize()` / `set_fee_bps()` and re-checked whenever the stored value is read.
-const MAX_FEE_BPS: u32 = 500;
-/// first. (#876)
-
-/// Basis-point denominator: 10_000 bps == 100%.
-const BPS_DENOMINATOR: u32 = 10_000;
-/// Upper bound on the platform fee (10%), enforced by `initialize()` and re-checked
-/// whenever the stored value is read.
-const MAX_FEE_BPS: u32 = 1_000;
 /// Maximum order_ids kept per address in the buyer/farmer escrow indexes. (#1289)
 /// Each deposit rewrites the whole index vector, so read/write cost grows
 /// linearly with its length. Once full, only the oldest *settled* entry is
@@ -94,6 +87,89 @@ const MAX_FEE_BPS: u32 = 1_000;
 const MAX_INDEX_ENTRIES: u32 = 1_000;
 
 pub use errors::EscrowError;
+// ---------------------------------------------------------------------------
+// EscrowError discriminant registry
+// Each variant has a stable u32 code that is part of the on-chain ABI.
+// NEVER reuse a code, even after removing a variant.
+// When adding a new variant, use NEXT_CODE and increment it.
+// NEXT_CODE: 34
+// NEXT_CODE: 35
+// ---------------------------------------------------------------------------
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum EscrowError {
+    NotFound = 1,
+    AlreadySettled = 2,
+    InDispute = 3,
+    Unauthorized = 4,
+    InvalidAmount = 5,
+    AlreadyExists = 6,
+    TimeoutNotReached = 7,
+    InvalidWasmHash = 8,
+    NoPendingAdmin = 9,
+    /// Provided token does not match the token used at deposit time.
+    InvalidToken = 10,
+    /// A v1 EscrowRecord entry could not be migrated to v2 Escrow.
+    MigrationFailed = 11,
+    /// Fewer valid signatures than the cooperative threshold.
+    NotEnoughSignatures = 12,
+    /// Cooperative members / threshold not yet configured.
+    CoopNotConfigured = 13,
+    /// Contract has already been initialized. (#837)
+    AlreadyInitialized = 14,
+    /// Caller is not the platform admin or does not hold the required role. (#837)
+    NotAdmin = 15,
+    /// Deposit amount is below the configured minimum (dust guard). (#857)
+    BelowMinDeposit = 16,
+    /// `batch_release` / `batch_deposit` exceeded its configured size. (#856, #1292)
+    BatchTooLarge = 17,
+    BelowMinDeposit        = 16,
+    /// A batch release, deposit, preview, or migration exceeded its configured size.
+    BatchTooLarge          = 17,
+    /// No snapshot exists for the requested (order_id, ledger_sequence). (#858)
+    SnapshotNotFound = 18,
+    /// Release called before the pre-order unlock date. (#875)
+    NotYetReleasable = 19,
+    /// Evidence submission window has closed (48 hours after dispute opened). (#877)
+    SubmissionWindowClosed = 20,
+    /// Auto-release time has not yet been reached. (#878)
+    AutoReleaseNotReached = 21,
+    /// Cooperative signer configuration exceeds maximum allowed. (#979)
+    TooManyCoopSigners = 22,
+    /// Deposit timeout is shorter than `MIN_TIMEOUT_SECS` from now. (#1291)
+    InvalidTimeout = 23,
+    /// `order_id` is at or above `MAX_ORDER_ID`. (#1291)
+    InvalidOrderId = 24,
+    /// `cooperative_royalty_bps` exceeds 10 000 (100%). (#1291)
+    InvalidRoyalty = 25,
+    /// Party already submitted `MAX_EVIDENCE_PER_PARTY` evidence hashes. (#1291)
+    EvidenceLimitReached = 26,
+    /// Operation requires the escrow to be in `Disputed` status. (#1291)
+    NotDisputed = 27,
+    /// Admin or settlement configuration has not been set; call `initialize` first. (#1291, #1301)
+    NotInitialized = 28,
+    /// Buyer equals farmer, or the cooperative address equals either party. (#1290)
+    InvalidParties = 29,
+    /// Coop threshold is 0, exceeds member count, or members contain duplicates. (#1296)
+    InvalidCoopConfig = 30,
+    /// `resolve_dispute` called on an escrow that is not in the `Disputed` state. (#1299)
+    NotInDispute = 31,
+    /// `fee_bps` exceeds MAX_FEE_BPS (500 = 5%). (#1723)
+    InvalidFeeBps = 32,
+    /// An admin transfer proposal has expired.
+    AdminProposalExpired = 33,
+    /// A buyer or farmer index is full of active escrows, so nothing can be evicted. (#1728)
+    IndexFull = 32,
+    /// An admin transfer proposal has expired.
+    AdminProposalExpired = 32,
+    /// Deposit token is not on the admin-managed allowlist (`allow_token`). (#1726)
+    TokenNotAllowed = 33,
+    /// `execute_upgrade` / `cancel_upgrade` called with no pending upgrade. (#1821)
+    NoPendingUpgrade = 34,
+    /// `execute_upgrade` called before the timelock delay has elapsed. (#1821)
+    UpgradeNotReady = 35,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 #[contracttype]
@@ -110,6 +186,67 @@ pub enum EscrowStatus {
 const MAX_ORDER_ID: u64 = 1_000_000_000_000;
 
 pub use storage::DataKey;
+#[derive(Clone)]
+#[contracttype]
+pub enum DataKey {
+    /// Per-escrow data — stored in persistent storage with individual TTL.
+    Escrow(u64),
+    /// Per-escrow token address (stored separately so token used at deposit is enforced at release).
+    Token(u64),
+    /// Contract metadata — stored in instance storage (shared TTL is fine).
+    Admin,
+    /// Contract metadata — stored in instance storage (shared TTL is fine).
+    Platform,
+    /// Reward token contract address for minting rewards on release (#851).
+    RewardTokenContract,
+    /// Reward rate in basis points (e.g. 100 = 1%). Admin-configurable via
+    /// `set_reward_bps`, falls back to 100 bps when unset. (#953)
+    RewardBps,
+    /// Cooperative multisig configuration (members + threshold), keyed by cooperative address. (#1297)
+    CoopConfig(Address),
+    /// Platform fee in basis points (e.g. 250 = 2.5%). Set by initialize(). (#837)
+    FeeBps,
+    /// Address that receives platform fees. Set by initialize(). (#837)
+    FeeDestination,
+    /// Flag set to true once initialize() has been called. (#837)
+    Initialized,
+    /// Admin-configurable minimum deposit amount in stroops. Falls back to
+    /// `MIN_DEPOSIT_STROOPS` when unset. (#857)
+    MinDeposit,
+    /// Point-in-time snapshot of an escrow record, keyed by (order_id,
+    /// ledger_sequence). Stored in temporary storage for the audit trail. (#858)
+    Snapshot(u64, u64),
+    /// Evidence hash entries for buyer (up to 5). (#877)
+    BuyerEvidence(u64),
+    /// Evidence hash entries for farmer (up to 5). (#877)
+    FarmerEvidence(u64),
+    /// Evidence submission storage counter per side per escrow. (#877)
+    BuyerEvidenceCount(u64),
+    /// Evidence submission storage counter per side per escrow. (#877)
+    FarmerEvidenceCount(u64),
+    /// Dispute opened timestamp. (#877)
+    DisputeOpenedAt(u64),
+    /// Auto-release days configurable by admin. (#878)
+    AutoReleaseDays,
+    /// Index of order_ids for a given buyer address. (#876)
+    BuyerEscrows(Address),
+    /// Index of order_ids for a given farmer address. (#876)
+    FarmerEscrows(Address),
+    /// Expiration timestamp for the current pending admin proposal.
+    AdminProposalExpiry,
+    /// Admin-managed allowlist entry for a deposit token. (#1726)
+    AllowedToken(Address),
+    /// Pending timelocked WASM upgrade proposal. (#1821)
+    PendingUpgrade,
+}
+
+/// A proposed contract WASM upgrade awaiting its timelock expiry. (#1821)
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingUpgrade {
+    pub new_wasm_hash: BytesN<32>,
+    pub eta: u64,
+}
 
 /// Full escrow record. `token` stores the SAC address used for this escrow (#683).
 #[contracttype]
@@ -1690,8 +1827,96 @@ impl EscrowContract {
         admin::accept_admin(env)
     }
 
+    /// Admin-only: propose a timelocked contract WASM upgrade. (#1821)
+    ///
+    /// Stores the proposed hash with an ETA of `now + UPGRADE_DELAY_SECS` (48h)
+    /// so users can exit before new code goes live. Rejects a zero hash.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EscrowError> {
+        let transfer: AdminTransfer = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        transfer.current_admin.require_auth();
+
+        let zero = BytesN::<32>::from_array(&env, &[0u8; 32]);
+        if new_wasm_hash == zero {
+            return Err(EscrowError::InvalidWasmHash);
+        }
+
+        let eta = env.ledger().timestamp().saturating_add(UPGRADE_DELAY_SECS);
+        let pending = PendingUpgrade {
+            new_wasm_hash: new_wasm_hash.clone(),
+            eta,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingUpgrade, &pending);
+
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("upg_prop")),
+            (new_wasm_hash, eta),
+        );
+        Ok(())
+    }
+
+    /// Admin-only: execute a previously proposed upgrade once its timelock has
+    /// elapsed. Fails with `UpgradeNotReady` before `eta`. (#1821)
+    pub fn execute_upgrade(env: Env) -> Result<(), EscrowError> {
+        let transfer: AdminTransfer = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        transfer.current_admin.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+
+        if env.ledger().timestamp() < pending.eta {
+            return Err(EscrowError::UpgradeNotReady);
+        }
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.deployer()
+            .update_current_contract_wasm(pending.new_wasm_hash.clone());
+
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("upg_exec")),
+            pending.new_wasm_hash,
+        );
+        Ok(())
+    }
+
+    /// Admin-only: cancel a pending upgrade proposal. (#1821)
+    pub fn cancel_upgrade(env: Env) -> Result<(), EscrowError> {
+        let transfer: AdminTransfer = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        transfer.current_admin.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("upg_cncl")),
+            pending.new_wasm_hash,
+        );
+        Ok(())
+    }
+
     /// Admin-only contract WASM upgrade. Validates `new_wasm_hash` is non-zero
     /// before invoking the deployer API to perform the update.
+    #[cfg(test)]
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EscrowError> {
         admin::upgrade(env, new_wasm_hash)
     }
@@ -5856,5 +6081,58 @@ mod deposit_path_test {
             s.client.try_batch_deposit(&entries),
             Err(Ok(EscrowError::InvalidParties))
         );
+    }
+
+    // ── #1821: timelocked upgrade ────────────────────────────────────────────
+
+    #[test]
+    fn upgrade_execute_before_delay_fails() {
+        let env = Env::default();
+        let contract_id = env.register(EscrowContract, ());
+        env.mock_all_auths();
+        env.as_contract(&contract_id, || {
+            setup_admin(&env);
+            let hash = BytesN::from_array(&env, &[7u8; 32]);
+            EscrowContract::propose_upgrade(env.clone(), hash).unwrap();
+            env.ledger().set_timestamp(UPGRADE_DELAY_SECS - 1);
+            assert_eq!(
+                EscrowContract::execute_upgrade(env.clone()),
+                Err(EscrowError::UpgradeNotReady)
+            );
+        });
+    }
+
+    #[test]
+    fn upgrade_execute_after_delay_succeeds() {
+        let env = Env::default();
+        let contract_id = env.register(EscrowContract, ());
+        env.mock_all_auths();
+        env.as_contract(&contract_id, || {
+            setup_admin(&env);
+            let hash = BytesN::from_array(&env, &[9u8; 32]);
+            EscrowContract::propose_upgrade(env.clone(), hash).unwrap();
+            env.ledger().set_timestamp(UPGRADE_DELAY_SECS);
+            assert_eq!(EscrowContract::execute_upgrade(env.clone()), Ok(()));
+            assert!(!env.storage().instance().has(&DataKey::PendingUpgrade));
+        });
+    }
+
+    #[test]
+    fn upgrade_cancel_clears_pending_proposal() {
+        let env = Env::default();
+        let contract_id = env.register(EscrowContract, ());
+        env.mock_all_auths();
+        env.as_contract(&contract_id, || {
+            setup_admin(&env);
+            let hash = BytesN::from_array(&env, &[3u8; 32]);
+            EscrowContract::propose_upgrade(env.clone(), hash).unwrap();
+            assert_eq!(EscrowContract::cancel_upgrade(env.clone()), Ok(()));
+            assert!(!env.storage().instance().has(&DataKey::PendingUpgrade));
+            env.ledger().set_timestamp(UPGRADE_DELAY_SECS + 1);
+            assert_eq!(
+                EscrowContract::execute_upgrade(env.clone()),
+                Err(EscrowError::NoPendingUpgrade)
+            );
+        });
     }
 }
