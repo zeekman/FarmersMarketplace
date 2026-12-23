@@ -12,6 +12,7 @@ const { sendPayment, getBalance } = require('../utils/stellar');
 const { invokeEscrowContract } = require('../utils/stellar-contracts');
 const { sendOrderEmails } = require('../utils/mailer');
 const logger = require('../logger');
+const { broadcastOrderUpdate } = require('../utils/orderUpdates');
 const { decryptUserSecretKey } = require('../utils/crypto');
 const escrowErrors = require('./escrowErrors');
 
@@ -223,6 +224,7 @@ class AutomaticOrderProcessor {
         await db.query('UPDATE orders SET status = $1 WHERE id = $2', ['payment_failed', order.id]);
         await db.query('UPDATE products SET quantity = quantity + $1 WHERE id = $2', [waitlistEntry.quantity, product.id]);
         await db.query('COMMIT');
+        broadcastOrderUpdate(buyer.id, order.id, 'payment_failed');
         return {
           success: false,
           error: `Insufficient XLM balance. Required: ${required.toFixed(7)}, Available: ${balance.toFixed(7)}`,
@@ -244,6 +246,7 @@ class AutomaticOrderProcessor {
         await db.query('UPDATE orders SET status = $1 WHERE id = $2', [failedStatus, order.id]);
         await db.query('UPDATE products SET quantity = quantity + $1 WHERE id = $2', [waitlistEntry.quantity, product.id]);
         await db.query('COMMIT');
+        broadcastOrderUpdate(buyer.id, order.id, failedStatus);
         return { ...paymentResult, orderId: order.id };
       }
 
@@ -263,6 +266,7 @@ class AutomaticOrderProcessor {
 
       // Commit transaction
       await db.query('COMMIT');
+      broadcastOrderUpdate(buyer.id, order.id, 'paid');
 
       return {
         success: true,

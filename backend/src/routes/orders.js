@@ -1,5 +1,4 @@
 const router = require('express').Router();
-const jwt = require('jsonwebtoken');
 const logger = require('../logger');
 const db = require('../db/schema');
 const auth = require('../middleware/auth');
@@ -51,11 +50,12 @@ const {
 const { getTierPrice, reserveCoupon, releaseCoupon } = require('./coupons');
 const { checkGeoFence, checkCoordinateGeoFence } = require('../utils/geocheck');
 const { broadcastStockUpdate } = require('../utils/stockUpdates');
+const { broadcastOrderUpdate } = require('../utils/orderUpdates');
 const { couponNowExpression } = require('../utils/couponTime');
 const signerService = require('../services/signerService');
 const { transition } = require('../models/orderStatus');
 const { parsePagination, sendPaginated } = require('../utils/pagination');
-const sse = require('../utils/sse');
+const { orderStream } = require('./sseStreams');
 const { getRewardSummary, maxRedeemableTokens, redeemRewardTokens, reissueRedeemedTokens } = require('../utils/rewardTokens');
 const { getEscrowPaused } = require('../utils/escrowPause');
 
@@ -341,6 +341,7 @@ async function handleBundleOrder(req, res, bundle_id, address_id, coupon_code, u
     paymentSubmitted = true;
     for (const orderId of orderIds) {
       await db.query('UPDATE orders SET status = $1, stellar_tx_hash = $2 WHERE id = $3', ['paid', txHash, orderId]);
+      broadcastOrderUpdate(req.user.id, orderId, 'paid');
     }
     const savings = parseFloat((individualTotal - totalPrice).toFixed(7));
     const responseData = {
@@ -383,6 +384,7 @@ async function handleBundleOrder(req, res, bundle_id, address_id, coupon_code, u
         await tx.query('UPDATE products SET quantity = quantity + $1 WHERE id = $2', [item.quantity, item.product_id]);
       }
     });
+    for (const orderId of orderIds) broadcastOrderUpdate(req.user.id, orderId, 'failed');
     const errorData = { success: false, message: 'Payment failed: ' + e.message, code: 'payment_failed', orderIds };
     if (idempotencyKey) await cacheResponse(idempotencyKey, { ...errorData, _status: 402 }, undefined, req.user.id);
     return res.status(402).json(errorData);
@@ -942,6 +944,7 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
       paymentSubmitted = true;
       await db.query('UPDATE orders SET status = $1, stellar_tx_hash = $2 WHERE id = $3', ['paid', txHash, orderId]);
     }
+    broadcastOrderUpdate(req.user.id, orderId, 'paid');
 
     const { rows: farmerRows } = await db.query(
       'SELECT id, name, email, stellar_public_key FROM users WHERE id = $1',
@@ -1331,6 +1334,7 @@ router.post('/:id/escrow', auth, async (req, res) => {
       'UPDATE orders SET status = $1, stellar_tx_hash = $2, escrow_balance_id = $3, escrow_status = $4, timeout_unix = $5 WHERE id = $6',
       ['paid', result.txHash, `soroban:${order.id}`, 'funded', timeoutUnix, order.id]
     );
+    broadcastOrderUpdate(order.buyer_id, order.id, 'paid');
     return res.json({ success: true, txHash: result.txHash });
   } catch (e) {
     return res.status(402).json({ success: false, message: 'Escrow funding failed: ' + e.message, code: 'escrow_failed' });
@@ -1610,51 +1614,8 @@ router.post('/:id/submit', auth, async (req, res) => {
   }
 });
 
-// SSE clients map: userId -> Set of response objects
-const orderClients = new Map();
-
-function broadcastOrderUpdate(userId, orderId, status) {
-  const clients = orderClients.get(userId);
-  if (!clients) return;
-  const payload = `data: ${JSON.stringify({ id: orderId, status })}\n\n`;
-  for (const res of clients) {
-    try { res.write(payload); } catch { /* ignore */ }
-  }
-}
-
 // GET /api/orders/stream — SSE for real-time order status (auth via ?token= query param)
-router.get('/stream', async (req, res) => {
-  const token = req.query.token;
-  if (!token) return res.status(401).json({ error: 'No token' });
-  let user;
-  try {
-    user = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
-    if (user.scope !== 'stream') return res.status(401).json({ error: 'Invalid token' });
-  } catch {
-    return res.status(401).json({ error: 'Invalid token' });
-  }
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders();
-
-  if (!orderClients.has(user.id)) orderClients.set(user.id, new Set());
-  orderClients.get(user.id).add(res);
-  const unregisterSse = sse.register(res);
-
-  const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* ignore */ } }, 30000);
-
-  req.on('close', () => {
-    clearInterval(heartbeat);
-    unregisterSse();
-    const clients = orderClients.get(user.id);
-    if (clients) {
-      clients.delete(res);
-      if (clients.size === 0) orderClients.delete(user.id);
-    }
-  });
-});
+router.get('/stream', orderStream);
 
 // GET /api/orders/:id/carbon — on-chain carbon offset record + shareable certificate URL
 router.get('/:id/carbon', auth, async (req, res) => {

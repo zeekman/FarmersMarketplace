@@ -3,6 +3,7 @@ const { findIncomingPaymentsByMemo } = require('../utils/stellar');
 const logger = require('../logger');
 const { sendLowStockAlert } = require('../utils/mailer');
 const { broadcastStockUpdate } = require('../utils/stockUpdates');
+const { broadcastOrderUpdate } = require('../utils/orderUpdates');
 const { mapEscrowError, isEscrowSuccess } = require('../services/escrowErrors');
 
 const POLL_INTERVAL_MS = parseInt(process.env.CONFIRM_PAYMENTS_INTERVAL_MS || '15000', 10);
@@ -16,7 +17,7 @@ const PAYMENT_EXPIRY_MS = 30 * 60 * 1000;
  */
 async function confirmPendingOrders() {
   const { rows: pendingOrders } = await db.query(
-    `SELECT o.id, o.total_price, o.stellar_memo, o.quantity, o.product_id, o.created_at,
+    `SELECT o.id, o.buyer_id, o.total_price, o.stellar_memo, o.quantity, o.product_id, o.created_at,
             p.farmer_id, u.stellar_public_key AS farmer_public_key
      FROM orders o
      JOIN products p ON p.id = o.product_id
@@ -75,6 +76,7 @@ async function confirmPendingOrders() {
             );
 
         if (!update.rowCount) continue;
+        broadcastOrderUpdate(order.buyer_id, order.id, txHash ? 'paid' : 'failed');
         if (txHash) {
           logger.info('[confirm] SEP-0007 order payment confirmed', {
             orderId: order.id,

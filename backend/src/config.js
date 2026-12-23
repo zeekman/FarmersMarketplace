@@ -29,6 +29,10 @@ const EnvSchema = z.object({
   DB_QUERY_TIMEOUT_POSTGRES: z.coerce.number().int().positive().default(10000),
   REDIS_URL: z.string().optional(),
 
+  // Realtime (SSE) fan-out
+  REALTIME_BACKEND: z.enum(['memory', 'redis', 'pg']).optional().or(z.literal('').transform(() => undefined)),
+  SSE_MAX_CONNECTIONS_PER_USER: z.coerce.number().int().positive().default(5),
+
   // Origins / CORS
   CLIENT_ORIGIN: z.string().default('http://localhost:3000'),
   FRONTEND_ORIGIN: z.string().default('http://localhost:5173'),
@@ -107,6 +111,14 @@ const EnvSchema = z.object({
   // Freshness alerts
   FRESHNESS_ALERT_DAYS: z.coerce.number().int().positive().default(3),
 }).superRefine((data, ctx) => {
+  const realtimeRequires = { redis: 'REDIS_URL', pg: 'DATABASE_URL' }[data.REALTIME_BACKEND];
+  if (realtimeRequires && !data[realtimeRequires]) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['REALTIME_BACKEND'],
+      message: `REALTIME_BACKEND=${data.REALTIME_BACKEND} requires ${realtimeRequires}`,
+    });
+  }
   if (data.NODE_ENV !== 'production') return;
   if (!data.REFRESH_TOKEN_SECRET) {
     ctx.addIssue({
