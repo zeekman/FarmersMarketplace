@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build-fuzz-escrow:
-    name: Build escrow fuzz target (PR)
+    name: Build escrow fuzz targets (PR)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     defaults:
@@ -31,6 +31,66 @@ jobs:
 
       - name: Build escrow_ops (no fuzzing)
         run: cargo +nightly fuzz build escrow_ops
+
+      - name: Build fuzz_resolve_dispute (no fuzzing)
+        run: cargo +nightly fuzz build fuzz_resolve_dispute
+
+      - name: Build fuzz_multisig_release (no fuzzing)
+        run: cargo +nightly fuzz build fuzz_multisig_release
+
+      - name: Build fuzz_release_to_stream (no fuzzing)
+        run: cargo +nightly fuzz build fuzz_release_to_stream
+
+  fuzz-targets-pr:
+    name: Fuzz new escrow targets (PR, bounded)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_resolve_dispute
+          - fuzz_multisig_release
+          - fuzz_release_to_stream
+    defaults:
+      run:
+        working-directory: contracts/escrow
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: contracts/escrow/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Run ${{ matrix.target }} for 5 minutes
+        id: fuzz
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=300
+
+      - name: Upload crashes
+        if: steps.fuzz.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: contracts/escrow/fuzz/artifacts/${{ matrix.target }}/
+          retention-days: 30
+
+      - name: Upload corpus
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          path: contracts/escrow/fuzz/corpus/${{ matrix.target }}/
+          retention-days: 30
+          if-no-files-found: ignore
 
   fuzz-escrow:
     name: Fuzz escrow (30 min)
@@ -88,3 +148,67 @@ jobs:
           gh issue create --repo "$GITHUB_REPOSITORY" \
             --title "Nightly fuzz crash: escrow_ops ($(date -u +%F))" \
             --body "The nightly escrow_ops fuzz run found a crash. Crash inputs are in the fuzz-crashes-escrow artifact of $RUN_URL"
+
+  fuzz-new-targets:
+    name: Fuzz ${{ matrix.target }} (30 min)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_resolve_dispute
+          - fuzz_multisig_release
+          - fuzz_release_to_stream
+    defaults:
+      run:
+        working-directory: contracts/escrow
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: contracts/escrow/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Run ${{ matrix.target }} for 30 minutes
+        id: fuzz
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=1800
+
+      - name: Upload crashes
+        if: steps.fuzz.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: contracts/escrow/fuzz/artifacts/${{ matrix.target }}/
+          retention-days: 30
+
+      - name: Upload corpus
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          path: contracts/escrow/fuzz/corpus/${{ matrix.target }}/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Open issue on crash
+        if: steps.fuzz.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Nightly fuzz crash: ${{ matrix.target }} ($(date -u +%F))" \
+            --body "The nightly ${{ matrix.target }} fuzz run found a crash. Crash inputs are in the fuzz-crashes-${{ matrix.target }} artifact of $RUN_URL"

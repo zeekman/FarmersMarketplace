@@ -58,6 +58,14 @@ const EnvSchema = z.object({
   // Rate limiting
   RATE_LIMIT_AUTH_MAX: z.coerce.number().int().positive().default(10),
   RATE_LIMIT_GENERAL_MAX: z.coerce.number().int().positive().default(100),
+  // Per-user write limits (see middleware/userRateLimits.js)
+  RATE_LIMIT_MESSAGE_USER_MAX: z.coerce.number().int().positive().default(30),
+  RATE_LIMIT_MESSAGE_USER_DAILY_MAX: z.coerce.number().int().positive().default(200),
+  RATE_LIMIT_REVIEW_USER_MAX: z.coerce.number().int().positive().default(10),
+  RATE_LIMIT_DISPUTE_USER_MAX: z.coerce.number().int().positive().default(5),
+  RATE_LIMIT_ALERT_USER_MAX: z.coerce.number().int().positive().default(50),
+  RATE_LIMIT_BULK_UPLOAD_USER_MAX: z.coerce.number().int().positive().default(5),
+  RATE_LIMIT_BULK_PREVIEW_USER_MAX: z.coerce.number().int().positive().default(30),
 
   // Platform fee
   PLATFORM_FEE_PERCENT: z.coerce.number().nonnegative().optional(),
@@ -178,6 +186,17 @@ const config = {
   redisUrl: env.REDIS_URL || null,
   GEO_API_TIMEOUT_MS: env.GEO_API_TIMEOUT_MS,
   freshnessAlertDays: env.FRESHNESS_ALERT_DAYS,
+
+  // Per-user write limits
+  userRateLimits: {
+    messagesPerMinute: env.RATE_LIMIT_MESSAGE_USER_MAX,
+    messagesPerDay: env.RATE_LIMIT_MESSAGE_USER_DAILY_MAX,
+    reviewsPerHour: env.RATE_LIMIT_REVIEW_USER_MAX,
+    disputesPerDay: env.RATE_LIMIT_DISPUTE_USER_MAX,
+    alertsPerDay: env.RATE_LIMIT_ALERT_USER_MAX,
+    bulkUploadsPerHour: env.RATE_LIMIT_BULK_UPLOAD_USER_MAX,
+    bulkPreviewsPerHour: env.RATE_LIMIT_BULK_PREVIEW_USER_MAX,
+  },
 };
 
 module.exports = config;

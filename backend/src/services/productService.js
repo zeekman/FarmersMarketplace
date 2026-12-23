@@ -10,6 +10,9 @@
  *   • SSE stock broadcast
  *   • cache invalidation  ← caller's responsibility after a bulk batch;
  *                           individual creates call it directly.
+ *
+ * Also owns the public API shape of a product (toPublicProduct /
+ * toOwnerProduct) and the rule for who may see an unavailable one.
  */
 
 const db = require('../db/schema');
@@ -18,8 +21,93 @@ const logger = require('../logger');
 const { broadcastStockUpdate } = require('../utils/stockUpdates');
 const { sendBackInStockEmail } = require('../utils/mailer');
 const { sendPushToUser } = require('../utils/pushNotifications');
+const { rewriteImageUrl } = require('../utils/cdn');
 
 const VALID_ALLERGENS = ['gluten', 'nuts', 'dairy', 'eggs', 'soy', 'shellfish'];
+
+// Everything an anonymous client may see. Columns added to `products` by later
+// migrations stay private until they are listed here on purpose.
+const PUBLIC_PRODUCT_FIELDS = Object.freeze([
+  'id', 'farmer_id', 'name', 'description', 'category', 'category_id',
+  'price', 'quantity', 'unit', 'weight_kg', 'image_url', 'video_url',
+  'nutrition', 'allergens', 'allowed_regions', 'grade', 'carbon_kg_per_unit',
+  'pricing_type', 'min_weight', 'max_weight', 'pricing_model', 'min_price',
+  'min_order_quantity', 'max_order_per_buyer',
+  'flash_sale_price', 'flash_sale_starts_at', 'flash_sale_ends_at',
+  'is_preorder', 'preorder_delivery_date',
+  'harvest_date', 'best_before', 'batch_id', 'available_until', 'created_at',
+  // Joined / computed by the product queries
+  'farmer_name', 'farmer_wallet', 'farmer_avatar', 'farmer_lat', 'farmer_lng',
+  'farmer_farm_address', 'avg_rating', 'review_count', 'order_count',
+]);
+
+// Extra fields for the owning farmer and admins.
+const OWNER_PRODUCT_FIELDS = Object.freeze([
+  'low_stock_threshold', 'low_stock_alerted', 'available_from', 'active',
+  'geo_fencing_enabled', 'geo_fence_lat', 'geo_fence_lng', 'geo_fence_radius_km',
+]);
+
+const IMAGE_FIELDS = ['image_url', 'farmer_avatar'];
+
+function pickFields(row, fields) {
+  const picked = {};
+  for (const field of fields) {
+    if (row[field] !== undefined) picked[field] = row[field];
+  }
+  return picked;
+}
+
+/** Serialize a product row for clients that do not own it. */
+function toPublicProduct(row) {
+  const product = pickFields(row, PUBLIC_PRODUCT_FIELDS);
+  for (const field of IMAGE_FIELDS) {
+    if (product[field]) product[field] = rewriteImageUrl(product[field]);
+  }
+  return product;
+}
+
+/** Serialize a product row for its farmer or an admin. */
+function toOwnerProduct(row) {
+  return { ...toPublicProduct(row), ...pickFields(row, OWNER_PRODUCT_FIELDS) };
+}
+
+/** True when `user` (may be undefined) is an admin or the farmer who owns `row`. */
+function canManageProduct(row, user) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  return row.farmer_id != null && String(row.farmer_id) === String(user.id);
+}
+
+/** Serialize a product row with the shape `user` is entitled to. */
+function serializeProduct(row, user) {
+  return canManageProduct(row, user) ? toOwnerProduct(row) : toPublicProduct(row);
+}
+
+const isInactive = (value) => value === false || value === 0;
+
+/**
+ * Whether the public may see this product. Expects the row to carry the
+ * farmer's `farmer_banned_at` and `farmer_active`.
+ * Keep in step with publicVisibilityConditions(), its SQL counterpart.
+ */
+function isPubliclyVisible(row, now = new Date()) {
+  if (isInactive(row.active) || isInactive(row.farmer_active) || row.farmer_banned_at) return false;
+  return !(row.available_from && new Date(row.available_from) > now);
+}
+
+/** SQL conditions for list queries that alias products as `p` and users as `u`. */
+function publicVisibilityConditions() {
+  const now = db.isPostgres ? 'NOW()' : "datetime('now')";
+  // `active` is an integer or a boolean depending on dialect and table; the
+  // text cast compares both. NULL counts as active, as it does for orders.
+  const isActive = (column) => `COALESCE(CAST(${column} AS TEXT), '1') NOT IN ('0', 'false')`;
+  return [
+    `(p.available_from IS NULL OR p.available_from <= ${now})`,
+    isActive('p.active'),
+    isActive('u.active'),
+    'u.banned_at IS NULL',
+  ];
+}
 
 /**
  * Insert one product row and record an initial price_history entry.
@@ -263,5 +351,13 @@ module.exports = {
   firePostCreateEffects,
   fireBatchPostCreateEffects,
   validateRow,
+  toPublicProduct,
+  toOwnerProduct,
+  canManageProduct,
+  serializeProduct,
+  isPubliclyVisible,
+  publicVisibilityConditions,
+  PUBLIC_PRODUCT_FIELDS,
+  OWNER_PRODUCT_FIELDS,
   VALID_ALLERGENS,
 };

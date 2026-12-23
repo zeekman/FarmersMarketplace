@@ -6,6 +6,8 @@ const { server: horizonServer } = require('../utils/stellar-config');
 const { jobsEnabled } = require('../jobs');
 const packageJson = require('../../package.json');
 
+const ESCROW_CONTRACT_ID = process.env.ESCROW_CONTRACT_ID || process.env.ESCROW_CONTRACT_ADDRESS || null;
+
 const TIMEOUT_MS = 2000; // 2s timeout as per Acceptance Criteria
 
 /**
@@ -186,6 +188,36 @@ async function checkSoroban(timeoutMs = TIMEOUT_MS) {
 }
 
 /**
+ * Reads the escrow contract's paused flag via `get_config`.
+ * Never throws: RPC/config failures are reported as unknown (paused: null).
+ */
+async function checkEscrowPaused(timeoutMs = TIMEOUT_MS) {
+  const startTime = Date.now();
+  if (!ESCROW_CONTRACT_ID) {
+    return { paused: null, status: 'unknown', message: 'ESCROW_CONTRACT_ID not configured' };
+  }
+
+  try {
+    const { getEscrowConfig } = require('../utils/escrow');
+    const config = await withTimeout(getEscrowConfig(ESCROW_CONTRACT_ID), timeoutMs, 'Escrow get_config');
+    const paused = Boolean(config && (config.paused === true || config.paused === 'true'));
+    return {
+      paused,
+      status: paused ? 'paused' : 'active',
+      responseTime: Date.now() - startTime,
+    };
+  } catch (error) {
+    logger.warn('Escrow paused-state check failed:', { error: error.message });
+    return {
+      paused: null,
+      status: 'unknown',
+      error: error.message,
+      responseTime: Date.now() - startTime,
+    };
+  }
+}
+
+/**
  * Checks whether this process is the jobs leader.
  */
 function isJobsLeader() {
@@ -202,6 +234,19 @@ function isJobsLeader() {
 // 1. Basic liveness check: dependency-free
 router.get(['/health', '/health/liveness'], (_, res) => {
   res.json({ status: 'ok' });
+});
+
+// 1b. API health: surfaces escrow paused state so clients can block checkout
+router.get(['/api/health', '/api/v1/health'], async (req, res) => {
+  const escrow = await checkEscrowPaused(TIMEOUT_MS);
+  const escrowPaused = escrow.paused === true;
+  res.status(200).json({
+    status: escrowPaused ? 'paused' : 'ok',
+    paused: escrowPaused,
+    escrowPaused,
+    escrow,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // 2. Readiness check: verifies DB SELECT 1 and db.ready migrations
@@ -238,11 +283,12 @@ router.get(
     const startTime = Date.now();
 
     try {
-      const [dbHealth, redisHealth, horizonHealth, sorobanHealth] = await Promise.all([
+      const [dbHealth, redisHealth, horizonHealth, sorobanHealth, escrowHealth] = await Promise.all([
         checkDb(TIMEOUT_MS),
         checkRedis(TIMEOUT_MS),
         checkHorizon(TIMEOUT_MS),
         checkSoroban(TIMEOUT_MS),
+        checkEscrowPaused(TIMEOUT_MS),
       ]);
 
       // Get PostgreSQL pool stats if available
@@ -261,6 +307,7 @@ router.get(
       const isHorizonHealthy = horizonHealth.status === 'healthy';
       const isSorobanHealthy = sorobanHealth.status === 'healthy';
 
+      const escrowPaused = escrowHealth.paused === true;
       const isHealthy = isDbHealthy && isRedisOk && isHorizonHealthy && isSorobanHealthy;
       const appVersion = packageJson.version || '1.0.0';
       const jobsLeader = isJobsLeader();
@@ -270,19 +317,23 @@ router.get(
         redis: redisHealth,
         horizon: horizonHealth,
         soroban: sorobanHealth,
+        escrow: escrowHealth,
       };
 
       const response = {
-        status: isHealthy ? 'ok' : 'degraded',
+        status: isHealthy ? (escrowPaused ? 'paused' : 'ok') : 'degraded',
         responseTime: overallResponseTime,
         timestamp: new Date().toISOString(),
         version: appVersion,
         jobsLeader,
+        paused: escrowPaused,
+        escrowPaused,
         services,
         db: dbHealth,
         redis: redisHealth,
         horizon: horizonHealth,
         soroban: sorobanHealth,
+        escrow: escrowHealth,
         ...(poolStats && { poolStats }),
       };
 
@@ -317,6 +368,7 @@ router.checkDbReady = checkDbReady;
 router.checkRedis = checkRedis;
 router.checkHorizon = checkHorizon;
 router.checkSoroban = checkSoroban;
+router.checkEscrowPaused = checkEscrowPaused;
 router.isJobsLeader = isJobsLeader;
 router.TIMEOUT_MS = TIMEOUT_MS;
 

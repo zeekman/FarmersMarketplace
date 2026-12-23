@@ -5,6 +5,7 @@ const auth = require('../middleware/auth');
 const validate = require('../middleware/validate');
 const requireEmailVerified = require('../middleware/requireEmailVerified');
 const createPerUserRateLimiter = require('../middleware/rateLimitPerUser');
+const { disputeLimit } = require('../middleware/userRateLimits');
 
 const orderRateLimit = createPerUserRateLimiter(
   parseInt(process.env.RATE_LIMIT_ORDER_USER_MAX || '10', 10),
@@ -56,6 +57,7 @@ const { transition } = require('../models/orderStatus');
 const { parsePagination, sendPaginated } = require('../utils/pagination');
 const { orderStream } = require('./sseStreams');
 const { getRewardSummary, maxRedeemableTokens, redeemRewardTokens, reissueRedeemedTokens } = require('../utils/rewardTokens');
+const { getEscrowPaused } = require('../utils/escrowPause');
 
 // XLM per kg per km
 const SHIPPING_RATE = 0.001;
@@ -101,6 +103,26 @@ async function restoreProductStock(productId, quantity) {
     [quantity, productId]
   );
   if (rows[0]) broadcastStockUpdate(productId, rows[0].quantity);
+}
+
+// #1822: emergency pause circuit breaker for escrow deposits/releases.
+// Refund-type exits (claim_timeout_refund, refund) intentionally stay available.
+async function rejectIfEscrowPaused(res) {
+  let paused = false;
+  try {
+    paused = await getEscrowPaused();
+  } catch (e) {
+    logger.warn('[orders] Unable to read escrow paused state', { error: e.message });
+    return false;
+  }
+  if (!paused) return false;
+  err(
+    res,
+    503,
+    'Escrow deposits are temporarily paused for maintenance. Please try again later.',
+    'escrow_paused'
+  );
+  return true;
 }
 
 // GET /api/orders/fee-preview
@@ -161,6 +183,8 @@ async function handleBundleOrder(req, res, bundle_id, address_id, coupon_code, u
   );
   const bundle = bundleRows[0];
   if (!bundle) return err(res, 404, 'Bundle not found', 'not_found');
+
+  if (use_soroban_escrow && (await rejectIfEscrowPaused(res))) return;
 
   const { rows: bundleItems } = await db.query(
     `SELECT bi.*, p.name as product_name, p.quantity as stock, p.price as product_price,
@@ -425,6 +449,8 @@ router.post('/', auth, requireEmailVerified, orderRateLimit, validate.order, asy
   if (bundle_id) {
     return await handleBundleOrder(req, res, bundle_id, address_id, coupon_code, use_soroban_escrow, idempotencyKey);
   }
+
+  if (use_soroban_escrow && (await rejectIfEscrowPaused(res))) return;
 
   const { rows: prodRows } = await db.query(
     `SELECT p.*, u.stellar_public_key as farmer_wallet, u.id as farmer_id
@@ -1276,6 +1302,7 @@ router.post('/:id/escrow', auth, async (req, res) => {
   const order = rows[0];
   if (!order) return err(res, 404, 'Order not found', 'not_found');
   if (order.escrow_status === 'funded') return err(res, 409, 'Escrow already funded', 'already_funded');
+  if (await rejectIfEscrowPaused(res)) return;
 
   const { rows: buyerRows } = await db.query(
     'SELECT stellar_public_key FROM users WHERE id = $1',
@@ -1315,7 +1342,7 @@ router.post('/:id/escrow', auth, async (req, res) => {
 });
 
 // POST /api/orders/:id/dispute
-router.post('/:id/dispute', auth, async (req, res) => {
+router.post('/:id/dispute', auth, disputeLimit, async (req, res) => {
   const { rows } = await db.query('SELECT * FROM orders WHERE id = $1', [req.params.id]);
   const order = rows[0];
   if (!order || (order.buyer_id !== req.user.id && req.user.role !== 'farmer'))
@@ -1352,13 +1379,6 @@ router.post('/:id/refund', auth, async (req, res) => {
     return err(res, 400, 'Not a Soroban order', 'invalid_state');
 
   try {
-    const result = await invokeEscrowContract({ action: 'refund', senderSecret: await decryptUserSecretKey(uRows[0].stellar_secret_key), orderId: Number(order.id), userId: req.user.id });
-    // Record the settlement separately: stellar_tx_hash keeps the buyer's
-    // original payment transaction and must never be overwritten.
-    await db.query(
-      'UPDATE orders SET escrow_status = $1, settlement_tx_hash = $2, settlement_type = $3, settled_at = CURRENT_TIMESTAMP WHERE id = $4',
-      ['refunded', result.txHash, 'refund', order.id]
-    );
     const result = await signerService.signAndSubmit({
       userId: req.user.id,
       purpose: 'order_refund',
@@ -1372,7 +1392,12 @@ router.post('/:id/refund', auth, async (req, res) => {
         });
       },
     });
-    await db.query('UPDATE orders SET escrow_status = $1, stellar_tx_hash = $2 WHERE id = $3', ['refunded', result.txHash, order.id]);
+    // Record the settlement separately: stellar_tx_hash keeps the buyer's
+    // original payment transaction and must never be overwritten.
+    await db.query(
+      'UPDATE orders SET escrow_status = $1, settlement_tx_hash = $2, settlement_type = $3, settled_at = CURRENT_TIMESTAMP WHERE id = $4',
+      ['refunded', result.txHash, 'refund', order.id]
+    );
     return res.json({ success: true, txHash: result.txHash });
   } catch (e) {
     const escrowErr = parseEscrowError(e, 'soroban');
@@ -1400,9 +1425,6 @@ async function claimOrderBalance(res, order, farmerId, message) {
     return err(res, 400, 'Soroban escrow is released by the buyer, not claimed', 'invalid_state');
   }
   try {
-    const txHash = await claimBalance({
-      claimantSecret: await decryptUserSecretKey(rows[0].stellar_secret_key),
-      balanceId: order.escrow_balance_id,
     const { txHash } = await signerService.signAndSubmit({
       userId: farmerId,
       purpose: 'order_claim_balance',

@@ -34,6 +34,9 @@ export default function RewardTokenCard() {
       <dl style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 12, margin: 0 }}>
         <div><dt style={{ fontSize: 12, color: '#595959' }}>Total balance</dt><dd style={{ margin: 0, fontWeight: 700 }}>{fmt(data.balance)}</dd></div>
         <div><dt style={{ fontSize: 12, color: '#595959' }}>Vested (redeemable)</dt><dd style={{ margin: 0, fontWeight: 700, color: '#2d6a4f' }}>{fmt(data.vested)}</dd></div>
+        {data.total_supply != null && (
+          <div><dt style={{ fontSize: 12, color: '#595959' }}>Total supply</dt><dd style={{ margin: 0, fontWeight: 700 }}>{fmt(data.total_supply)}</dd></div>
+        )}
         <div>
           <dt style={{ fontSize: 12, color: '#595959' }}>Unvested</dt>
           <dd style={{ margin: 0, fontWeight: 700 }}>

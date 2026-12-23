@@ -369,6 +369,16 @@ Delivery is best-effort: if the bus is down, clients on the instance that made t
 |---|---|---|
 | `RATE_LIMIT_AUTH_MAX` | `10` | Max auth requests per window |
 | `RATE_LIMIT_GENERAL_MAX` | `100` | Max general requests per window |
+| `RATE_LIMIT_MESSAGE_USER_MAX` | `30` | Messages per user per minute |
+| `RATE_LIMIT_MESSAGE_USER_DAILY_MAX` | `200` | Messages per user per day |
+| `RATE_LIMIT_REVIEW_USER_MAX` | `10` | Reviews per user per hour |
+| `RATE_LIMIT_DISPUTE_USER_MAX` | `5` | Disputes per user per day, across `POST /disputes` and `POST /orders/:id/dispute` |
+| `RATE_LIMIT_ALERT_USER_MAX` | `50` | Back-in-stock alerts per user per day |
+| `RATE_LIMIT_BULK_UPLOAD_USER_MAX` | `5` | Bulk product imports per user per hour, across `/products/import` and `/products/bulk` |
+| `RATE_LIMIT_BULK_PREVIEW_USER_MAX` | `30` | Bulk import previews (`?dry_run=true`) per user per hour |
+
+Per-user limits do not apply to admins. They are shared across instances when
+`REDIS_URL` is set; otherwise each process counts separately.
 
 ### Logging (Optional)
 

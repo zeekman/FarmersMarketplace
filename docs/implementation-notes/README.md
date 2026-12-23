@@ -16,3 +16,9 @@ the current state of the code. For current, maintained documentation see:
 These files previously lived at the repository root (and a few under
 `backend/`); they were moved here to keep the root directory focused on
 entry-point docs (`README.md`, `CONTRIBUTING.md`).
+
+> **Note:** The deprecated `contracts/cooperative` crate described in
+> [ADR-0001](../adr/0001-cooperative-multisig.md) has been removed. All
+> cooperative release flows now go through escrow's per-cooperative
+> `multisig_release`. Any implementation notes below that reference the old
+> cooperative contract are historical only and no longer apply.

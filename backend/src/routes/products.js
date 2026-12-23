@@ -4,6 +4,7 @@ const auth = require('../middleware/auth');
 const requireEmailVerified = require('../middleware/requireEmailVerified');
 const cache = require('../cache');
 const validate = require('../middleware/validate');
+const { stockAlertLimit } = require('../middleware/userRateLimits');
 const upload = require('../middleware/upload');
 const { err } = require('../middleware/error');
 const { sanitizeText } = require('../utils/sanitize');
@@ -11,6 +12,12 @@ const { rewriteImageUrl } = require('../utils/cdn');
 const { sendBackInStockEmail } = require('../utils/mailer');
 const { sendPushToUser } = require('../utils/pushNotifications');
 const AutomaticOrderProcessor = require('../services/AutomaticOrderProcessor');
+const {
+  canManageProduct,
+  serializeProduct,
+  isPubliclyVisible,
+  publicVisibilityConditions,
+} = require('../services/productService');
 const logger = require('../logger');
 const { broadcastStockUpdate } = require('../utils/stockUpdates');
 const { stockStream } = require('./sseStreams');
@@ -58,7 +65,10 @@ function optionalAuth(req, res, next) {
 // GET /api/products - public browse with optional filters
 async function listProducts(req, res) {
   const role = req.user?.role || 'public';
-  const cacheKey = `products:${role}:${JSON.stringify(req.query)}`;
+  // Farmers see extra fields on their own products only, so their pages cannot
+  // be shared with other farmers.
+  const audience = role === 'farmer' ? `farmer:${req.user.id}` : role;
+  const cacheKey = `products:${audience}:${JSON.stringify(req.query)}`;
   const cached = await cache.get(cacheKey);
   if (cached) return res.json(cached);
 
@@ -77,7 +87,7 @@ async function listProducts(req, res) {
   if (available === 'true') conditions.push('p.quantity > 0');
   conditions.push(`(p.best_before IS NULL OR p.best_before >= CURRENT_DATE)`);
   const now = db.isPostgres ? 'NOW()' : "datetime('now')";
-  conditions.push(`(p.available_from IS NULL OR p.available_from <= ${now})`);
+  conditions.push(...publicVisibilityConditions());
   conditions.push(`(p.available_until IS NULL OR p.available_until >= ${now})`);
   if (category) { conditions.push(`c.slug = $${params.length + 1}`); params.push(category); }
   if (minPrice !== undefined) { const min = parseFloat(minPrice); if (!Number.isNaN(min)) { conditions.push(`p.price >= $${params.length + 1}`); params.push(min); } }
@@ -147,19 +157,14 @@ async function listProducts(req, res) {
     [...params, limit, offset]
   );
 
-  // Rewrite local upload paths to CDN in production
-  const productsWithImages = products.map((p) => ({
-    ...p,
-    image_url: rewriteImageUrl(p.image_url),
-    farmer_avatar: rewriteImageUrl(p.farmer_avatar),
-  }));
-
-  const payload = { success: true, data: productsWithImages, total, page, limit, totalPages: Math.ceil(total / limit) };
-  if (role !== 'farmer') {
-    payload.data = payload.data.map((row) =>
-      Object.fromEntries(Object.entries(row).filter(([key]) => key !== 'low_stock_threshold'))
-    );
-  }
+  const payload = {
+    success: true,
+    data: products.map((product) => serializeProduct(product, req.user)),
+    total,
+    page,
+    limit,
+    totalPages: Math.ceil(total / limit),
+  };
   await cache.set(cacheKey, payload, 60);
   res.json(payload);
 }
@@ -187,31 +192,27 @@ router.get('/categories', async (_req, res) => {
 router.get('/search', optionalAuth, listProducts);
 
 // GET /api/products/:id
-router.get('/:id', async (req, res) => {
-  const product = (await db.query(`
-    SELECT p.*, u.name AS farmer_name, u.stellar_public_key AS farmer_wallet
-    FROM products p
-    JOIN users u ON p.farmer_id = u.id
-    WHERE p.id = $1
-  `, [req.params.id])).rows[0];
-  if (!product) return res.status(404).json({ error: 'Product not found' });
+router.get('/:id', optionalAuth, async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT p.*, u.name AS farmer_name, u.stellar_public_key AS farmer_wallet,
+            u.banned_at AS farmer_banned_at, u.active AS farmer_active
+     FROM products p
+     JOIN users u ON p.farmer_id = u.id
+     WHERE p.id = $1`,
+    [req.params.id]
+  );
+  const product = rows[0];
 
-  // #616 — hide product if not yet available per scheduling
-  const schedule = (await db.query('SELECT available_from FROM product_scheduling WHERE product_id = $1', [product.id])).rows[0];
-  if (schedule && new Date(schedule.available_from) > new Date()) {
-    return res.status(404).json({
-      success: false,
-      error: 'not_yet_available',
-      message: 'Product not yet available',
-      code: 'not_yet_available',
-      available_from: product.available_from,
-    });
+  // An unavailable product answers exactly like a missing one, so the response
+  // does not reveal that it exists.
+  if (!product || (!isPubliclyVisible(product) && !canManageProduct(product, req.user))) {
+    return err(res, 404, 'Product not found', 'not_found');
   }
 
   res.json({
     success: true,
     data: {
-      ...product,
+      ...serializeProduct(product, req.user),
       avg_rating: product.avg_rating ?? 0,
       review_count: product.review_count ?? 0,
     },
@@ -223,6 +224,9 @@ router.get('/:id', async (req, res) => {
  * /api/products/{id}:
  *   get:
  *     summary: Get product by ID
+ *     description: >
+ *       Authentication is optional. The owning farmer and admins also receive
+ *       stock-threshold, scheduling and geo-fence fields.
  *     tags: [Products]
  *     parameters:
  *       - in: path
@@ -240,7 +244,7 @@ router.get('/:id', async (req, res) => {
  *                 success: { type: boolean }
  *                 data: { $ref: '#/components/schemas/Product' }
  *       404:
- *         description: Product not found
+ *         description: Product not found, or not available to the caller
  *         content:
  *           application/json:
  *             schema: { $ref: '#/components/schemas/Error' }
@@ -614,7 +618,7 @@ router.patch('/:id/restock', auth, restockProduct);
 router.post('/:id/restock', auth, restockProduct);
 
 // POST /api/products/:id/alert
-router.post('/:id/alert', auth, async (req, res) => {
+router.post('/:id/alert', auth, stockAlertLimit, async (req, res) => {
   if (req.user.role !== 'buyer') return err(res, 403, 'Only buyers can set alerts', 'forbidden');
   const { rows } = await db.query('SELECT id, quantity FROM products WHERE id = $1', [req.params.id]);
   if (!rows[0]) return err(res, 404, 'Product not found', 'not_found');

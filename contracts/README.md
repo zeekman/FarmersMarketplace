@@ -7,7 +7,7 @@ Two payout paths exist. They are not interchangeable and currently do not compos
 `escrow::release` / `release_to_stream` settle an order in one transaction:
 
 - `fee_amount` → fee destination (platform), transferred immediately.
-- `royalty_amount` → cooperative (when the escrow has cooperative accounting), transferred immediately.
+- `royalty_amount` → cooperative (when the escrow has cooperative accounting via `set_coop`), transferred immediately.
 - `farmer_amount` → farmer, transferred immediately (or booked as a payment stream's deposit for `release_to_stream`).
 - A best-effort reward mint follows (reward-token, minter = escrow).
 
@@ -28,14 +28,24 @@ Current state: **escrow does not call `credit`.** `deploy.sh` sets escrow as cre
 
 ## Rules that hold on either path
 
-- Fee is basis points, `0..=10_000`; `InvalidFeeBps` otherwise.
+- Fee is basis points, capped at the shared `MAX_FEE_BPS = 500` (5%) constant from `fm-math`; both escrow and creator-earnings enforce it and return `InvalidFeeBps` above 500.
 - `farmer + fee == gross` for every credit (no value created or destroyed).
 - A creator cannot be the platform address (`CreatorIsPlatform`), because both share the balance key space.
 - `credit` and `claim` are rejected while paused (`Paused`).
 - `claim` on a zero balance returns `ZeroBalance`.
+
+## TTL policy
+
+`creator-earnings` stores `Balance` and `LifetimeEarned` in `persistent()` storage and extends their TTL on every read-modify-write, using the shared `TTL_MIN` / `TTL_MAX` constants (the same ones escrow uses). Instance storage TTL is extended on every state-changing entrypoint (`credit`, `batch_credit`, `claim`, `set_paused`, and the admin functions).
+
+Persistent entries that are never bumped are archived once their TTL runs out; reads then fall back to `0` and a later `credit` would overwrite the archived balance instead of adding to it. An off-chain keeper (analogous to the backend `escrowTtlKeeper` job) is expected to bump long-lived creator entries before expiry so balances are never archived.
 
 ## Open decisions before wiring escrow → `credit`
 
 - Token custody: escrow must transfer the gross amount to creator-earnings before calling `credit`, or the ledger has no backing funds. Decide whether this replaces or sits beside the direct transfer per order.
 - Fee source: escrow's fee and creator-earnings' `fee_bps` must not both be charged on the same order.
 - Integration test: deploy token, escrow, creator-earnings and reward-token, wire as `deploy.sh` does, then deposit → release → credit → claim, asserting buyer, farmer, platform and cooperative balances and total conservation.
+
+## Cooperative releases
+
+Cooperative payouts are handled entirely by escrow: `set_coop` registers a cooperative's multisig configuration on the escrow, and `multisig_release` releases funds once the configured signers approve. The standalone `contracts/cooperative` crate was deprecated under ADR-0001 (#1717) and has been removed in this PR; escrow's per-cooperative `multisig_release` is the only authoritative multisig implementation.
