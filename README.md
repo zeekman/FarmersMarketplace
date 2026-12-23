@@ -643,3 +643,6 @@ For security vulnerabilities, follow the process in [SECURITY.md](./SECURITY.md)
 
 <!-- handsoff-issue-1714 -->
 - #1714: `CONTRACT_VERSION` is still 1 after many storage changes; define a versioned migration path
+
+<!-- handsoff-issue-1896 -->
+- #1896: Accessibility audit and fixes for checkout, wallet and dashboard flows
