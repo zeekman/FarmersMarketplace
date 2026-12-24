@@ -132,6 +132,8 @@ case "${1:-help}" in
     # Admin-only. <buyer_bps> is the buyer's share of the escrow in basis points
     # (0..=10000): 0 = all to the farmer, 10000 = full refund, 6000 = 60/40 split.
     # The farmer's share has the platform fee and cooperative royalty deducted.
+    # (This is the only resolve_dispute signature; the old boolean
+    # `release_to_farmer` variant no longer exists.)
     CONTRACT_ID="${CONTRACT_ID:?Set CONTRACT_ID}"
     invoke resolve_dispute --order_id "$2" --buyer_bps "$3"
     ;;

@@ -33,14 +33,14 @@ const STROOPS_PER_XLM = 10_000_000;
 
 // ── ledger persistence ──────────────────────────────────────────────────────
 
-async function storeEvent({ creatorAddress, amount, feeAmount, txHash, eventType, ledgerSequence }) {
+async function storeEvent({ creatorAddress, token, amount, feeAmount, txHash, eventType, ledgerSequence }) {
   try {
     await db.query(
       `INSERT INTO creator_earnings_ledger
-         (creator_address, amount, fee_amount, tx_hash, event_type, ledger_sequence)
-       VALUES ($1, $2, $3, $4, $5, $6)
+         (creator_address, token, amount, fee_amount, tx_hash, event_type, ledger_sequence)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (tx_hash, event_type, ledger_sequence) DO NOTHING`,
-      [creatorAddress, amount, feeAmount, txHash, eventType, ledgerSequence]
+      [creatorAddress, token, amount, feeAmount, txHash, eventType, ledgerSequence]
     );
   } catch (err) {
     logger.error('[CreatorEarningsMonitor] Failed to store event:', err.message);
@@ -77,18 +77,19 @@ async function saveLastLedger(contractId, ledger) {
 }
 
 // ── event handlers ───────────────────────────────────────────────────────────
-// credit data: (creator: Address, farmer_amount: i128, fee_amount: i128)
-// claim  data: (creator: Address, amount_claimed: i128)
+// credit data: (creator: Address, token: Address, farmer_amount: i128, fee_amount: i128)
+// claim  data: (creator: Address, token: Address, amount_claimed: i128)
 
 async function handleCredit(data, txHash, ledgerSequence) {
-  if (!Array.isArray(data) || data.length < 3) return;
-  const [creatorAddress, farmerAmount, feeAmount] = data;
-  if (!creatorAddress) return;
+  if (!Array.isArray(data) || data.length < 4) return;
+  const [creatorAddress, token, farmerAmount, feeAmount] = data;
+  if (!creatorAddress || !token) return;
 
-  logger.info(`[CreatorEarningsMonitor] credit event — creator ${creatorAddress}`);
+  logger.info(`[CreatorEarningsMonitor] credit event — creator ${creatorAddress} token ${token}`);
 
   await storeEvent({
     creatorAddress: String(creatorAddress),
+    token: String(token),
     amount: Number(farmerAmount) / STROOPS_PER_XLM,
     feeAmount: Number(feeAmount) / STROOPS_PER_XLM,
     txHash,
@@ -98,14 +99,15 @@ async function handleCredit(data, txHash, ledgerSequence) {
 }
 
 async function handleClaim(data, txHash, ledgerSequence) {
-  if (!Array.isArray(data) || data.length < 2) return;
-  const [creatorAddress, amountClaimed] = data;
-  if (!creatorAddress) return;
+  if (!Array.isArray(data) || data.length < 3) return;
+  const [creatorAddress, token, amountClaimed] = data;
+  if (!creatorAddress || !token) return;
 
-  logger.info(`[CreatorEarningsMonitor] claim event — creator ${creatorAddress}`);
+  logger.info(`[CreatorEarningsMonitor] claim event — creator ${creatorAddress} token ${token}`);
 
   await storeEvent({
     creatorAddress: String(creatorAddress),
+    token: String(token),
     amount: Number(amountClaimed) / STROOPS_PER_XLM,
     feeAmount: 0,
     txHash,

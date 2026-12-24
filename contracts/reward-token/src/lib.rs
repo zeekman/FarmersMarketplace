@@ -185,9 +185,36 @@ fn vested_amount(schedule: &VestingSchedule, ledger: u32) -> i128 {
     if ledger >= schedule.end_ledger {
         return schedule.total;
     }
+    if ledger <= schedule.start_ledger {
+        return 0;
+    }
     let elapsed = (ledger - schedule.start_ledger) as i128;
     let duration = (schedule.end_ledger - schedule.start_ledger) as i128;
     schedule.total * elapsed / duration
+}
+
+/// Model (a): vesting locks part of the regular balance.
+/// `locked` is the portion of `total` that has not yet vested at `ledger`.
+fn locked_amount(e: &Env, id: &Address) -> i128 {
+    match read_vesting(e, id) {
+        Some(schedule) => {
+            let vested = vested_amount(&schedule, e.ledger().sequence());
+            let locked = schedule.total - vested;
+            if locked < 0 {
+                0
+            } else {
+                locked
+            }
+        }
+        None => 0,
+    }
+}
+
+fn check_unlocked(e: &Env, id: &Address, balance: i128, amount: i128) {
+    let locked = locked_amount(e, id);
+    if balance - amount < locked {
+        panic!("insufficient unlocked balance");
+    }
 }
 
 fn validate_vesting(total: i128, start_ledger: u32, cliff_ledger: u32, end_ledger: u32) -> bool {
@@ -413,9 +440,13 @@ impl RewardToken {
         Ok(())
     }
 
+    /// Model (a): vesting locks part of the regular balance rather than minting
+    /// tokens on claim, so `claimed` is unused and `vested_balance` reports the
+    /// amount of the schedule that has vested (and is therefore unlocked) at the
+    /// current ledger.
     pub fn vested_balance(e: Env, account: Address) -> i128 {
         match read_vesting(&e, &account) {
-            Some(schedule) => vested_amount(&schedule, e.ledger().sequence()) - schedule.claimed,
+            Some(schedule) => vested_amount(&schedule, e.ledger().sequence()),
             None => 0,
         }
     }
@@ -430,6 +461,7 @@ impl RewardToken {
         if from_balance < amount {
             return Err(TokenError::InsufficientBalance);
         }
+        check_unlocked(e, from, from_balance, amount);
         let config = get_config(e);
         let fee = fm_compute_fee(amount, config.fee_bps).map_err(|_| TokenError::Overflow)?;
         let net = amount - fee;
@@ -473,6 +505,7 @@ impl RewardToken {
         if balance < amount {
             return Err(TokenError::InsufficientBalance);
         }
+        check_unlocked(e, from, balance, amount);
         write_balance(e, from, balance - amount);
         let supply = read_total_supply(e);
         let new_supply = supply.checked_sub(amount).expect("supply underflow");
@@ -988,5 +1021,169 @@ mod test {
             l.sequence_number = expiration + 1;
         });
         assert_eq!(client.allowance(&user, &spender), 0i128);
+    }
+
+    fn set_ledger(e: &Env, seq: u32) {
+        e.ledger().with_mut(|l| {
+            l.sequence_number = seq;
+        });
+    }
+
+    /// Mints 1_000 to `user` and vests 400 of it from ledger 100 to 200 with a
+    /// cliff at 150. Locked = 400 - vested(now); the remaining 600 is always free.
+    fn setup_vesting(e: &Env) -> (Address, Address, Address) {
+        let (contract_id, admin, user, spender) = setup(e);
+        let client = RewardTokenClient::new(e, &contract_id);
+        client.mint(&user, &1_000i128);
+        client.set_vesting(&user, &400i128, &100u32, &150u32, &200u32, &false);
+        (contract_id, admin, user)
+    }
+
+    #[test]
+    fn vesting_before_cliff_locks_all_vested_tokens() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 120);
+
+        assert_eq!(client.vested_balance(&user), 0i128);
+        // 600 unlocked, 400 locked.
+        client.transfer(&user, &Address::generate(&e), &600i128);
+        assert_eq!(client.balance(&user), 400i128);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vesting_before_cliff_transfer_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 120);
+        client.transfer(&user, &Address::generate(&e), &601i128);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vesting_before_cliff_burn_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 120);
+        client.burn(&user, &601i128);
+    }
+
+    #[test]
+    fn vesting_at_cliff_unlocks_cliff_portion() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 150);
+
+        // vested = 400 * 50 / 100 = 200, locked = 200.
+        assert_eq!(client.vested_balance(&user), 200i128);
+        client.transfer(&user, &Address::generate(&e), &800i128);
+        assert_eq!(client.balance(&user), 200i128);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vesting_at_cliff_transfer_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 150);
+        client.transfer(&user, &Address::generate(&e), &801i128);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vesting_at_cliff_burn_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 150);
+        client.burn(&user, &801i128);
+    }
+
+    #[test]
+    fn vesting_midway_unlocks_partial() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 175);
+
+        // vested = 400 * 75 / 100 = 300, locked = 100.
+        assert_eq!(client.vested_balance(&user), 300i128);
+        client.transfer(&user, &Address::generate(&e), &900i128);
+        assert_eq!(client.balance(&user), 100i128);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vesting_midway_transfer_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 175);
+        client.transfer(&user, &Address::generate(&e), &901i128);
+    }
+
+    #[test]
+    #[should_panic]
+    fn vesting_midway_burn_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 175);
+        client.burn(&user, &901i128);
+    }
+
+    #[test]
+    fn vesting_after_end_unlocks_everything() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 250);
+
+        assert_eq!(client.vested_balance(&user), 400i128);
+        client.transfer(&user, &Address::generate(&e), &1_000i128);
+        assert_eq!(client.balance(&user), 0i128);
+    }
+
+    #[test]
+    fn vesting_after_end_burn_allowed() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        set_ledger(&e, 250);
+
+        client.burn(&user, &1_000i128);
+        assert_eq!(client.balance(&user), 0i128);
+    }
+
+    #[test]
+    fn vesting_does_not_affect_other_accounts() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, user) = setup_vesting(&e);
+        let client = RewardTokenClient::new(&e, &contract_id);
+        let other = Address::generate(&e);
+        client.mint(&other, &500i128);
+        set_ledger(&e, 120);
+
+        // `other` has no schedule, so its full balance is transferable.
+        client.transfer(&other, &user, &500i128);
+        assert_eq!(client.balance(&other), 0i128);
     }
 }

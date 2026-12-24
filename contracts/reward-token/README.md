@@ -71,11 +71,38 @@ revokes an allowance regardless of `expiration_ledger`.
 
 ## Vesting and the transfer fee
 
+### Vesting model
+
+Vesting uses **model (a): vesting locks part of the regular balance**. A schedule
+set with `set_vesting` records `total`, `claimed`, `start_ledger`, `cliff_ledger`
+and `end_ledger` for an account. Tokens are minted into the account's regular
+balance as usual; the schedule does not mint anything on its own.
+
 `balance()` returns the full token balance, **including unvested tokens**. This is
 intentional: SEP-41 has no notion of vesting, so wallets and explorers will display
-the total balance. Unvested tokens are not spendable — `transfer` and
-`transfer_from` enforce vested-only amounts and reject any attempt to move tokens
-that have not yet vested.
+the total balance.
+
+The amount that is still locked at the current ledger is:
+
+```
+locked = total - vested_amount(now)
+```
+
+where `vested_amount(now)` is `0` before `cliff_ledger`, ramps linearly from
+`start_ledger` to `end_ledger` between the cliff and the end, and equals `total`
+from `end_ledger` onwards.
+
+`transfer`, `transfer_from`, `burn` and `burn_from` enforce the lock: any call that
+would leave the account with `balance - amount < locked` is rejected. In other
+words, only vested tokens are spendable, and unvested tokens cannot be moved or
+burned.
+
+`vested_balance(account)` reports the vested amount consistent with this model: it
+returns `vested_amount(now)` (capped at the account's `total`), i.e. the portion of
+the balance that is unlocked and spendable at the current ledger. It does not
+decrease over time; the locked portion shrinks as the schedule progresses.
+
+### Transfer fee
 
 A transfer fee is applied on `transfer`/`transfer_from`. The fee is deducted from
 the transferred amount and does not affect the SEP-41 function signatures or event

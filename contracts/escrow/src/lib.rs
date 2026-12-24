@@ -75,9 +75,6 @@ const MAX_ESCROW_PAGE_SIZE: u32 = 100;
 /// Upper bound on the platform fee (500 bps = 5%), per ADR 0002. Enforced by
 /// `initialize()` / `set_fee_bps()` and re-checked whenever the stored value is read.
 const MAX_FEE_BPS: u32 = 500;
-/// Maximum number of order IDs kept per buyer/farmer index; the oldest is dropped
-/// first. (#876, #1289)
-const MAX_INDEX_ENTRIES: u32 = 1_000;
 
 /// Maximum order_ids kept per address in the buyer/farmer escrow indexes. (#1289)
 /// Each deposit rewrites the whole index vector, so read/write cost grows

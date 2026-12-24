@@ -90,8 +90,16 @@ router.get('/:address/balance', auth, async (req, res) => {
     return err(res, 503, 'Creator Earnings contract is not configured', 'contract_unconfigured');
   }
 
+  const tokenContractId = config.sorobanXlmTokenContractId;
+  if (!tokenContractId) {
+    return err(res, 503, 'Creator Earnings token is not configured', 'token_unconfigured');
+  }
+
   try {
-    const sim = await simulateContractCall(contractId, 'balance', [{ type: 'address', value: address }]);
+    const sim = await simulateContractCall(contractId, 'balance', [
+      { type: 'address', value: address },
+      { type: 'address', value: tokenContractId },
+    ]);
     if (!sim.success) {
       return err(res, 502, `Failed to read balance: ${sim.error}`, 'rpc_error');
     }
@@ -151,8 +159,16 @@ router.get('/:address/lifetime', auth, async (req, res) => {
     return err(res, 503, 'Creator Earnings contract is not configured', 'contract_unconfigured');
   }
 
+  const tokenContractId = config.sorobanXlmTokenContractId;
+  if (!tokenContractId) {
+    return err(res, 503, 'Creator Earnings token is not configured', 'token_unconfigured');
+  }
+
   try {
-    const sim = await simulateContractCall(contractId, 'lifetime_earned', [{ type: 'address', value: address }]);
+    const sim = await simulateContractCall(contractId, 'lifetime_earned', [
+      { type: 'address', value: address },
+      { type: 'address', value: tokenContractId },
+    ]);
     if (!sim.success) {
       return err(res, 502, `Failed to read lifetime earnings: ${sim.error}`, 'rpc_error');
     }
@@ -292,7 +308,11 @@ router.post('/:address/claim', auth, async (req, res) => {
     return res.status(_status).json(clientBody);
   } catch (error) {
     // Do NOT cache error responses — allow the client to retry with a fresh key
-    return err(res, 502, `Claim failed: ${error.message}`, 'claim_failed');
+    const message = error.message || '';
+    if (/ZeroBalance/i.test(message)) {
+      return err(res, 400, 'No claimable balance for this token', 'zero_balance');
+    }
+    return err(res, 502, `Claim failed: ${message}`, 'claim_failed');
   }
 });
 
