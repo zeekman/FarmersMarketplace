@@ -1,21 +1,34 @@
 'use strict';
 
 const db = require('../db/schema');
-const { sendPayment } = require('../utils/stellar');
+const { invokeEscrowContract } = require('../utils/stellar');
 const { decryptUserSecretKey } = require('../utils/crypto');
 const mailer = require('../utils/mailer');
 const logger = require('../logger');
 
 async function closeExpiredAuctions() {
   const nowExpression = db.isPostgres ? 'NOW()' : "datetime('now')";
+  const expiredPredicate = db.isPostgres
+    ? `a.ends_at <= ${nowExpression}`
+    : `julianday(a.ends_at) <= julianday(${nowExpression})`;
   const { rows: expired } = await db.query(
     `SELECT a.*, u.stellar_public_key AS farmer_wallet, u.email AS farmer_email, u.name AS farmer_name
      FROM auctions a
      JOIN users u ON a.farmer_id = u.id
-     WHERE a.status = 'active' AND a.ends_at <= ${nowExpression}`
+     WHERE a.status = 'open' AND ${expiredPredicate}`
   );
 
   for (const auction of expired) {
+    const claim = await db.query(
+      `UPDATE auctions SET status = 'settling'
+       WHERE id = $1 AND status = 'open' AND ${db.isPostgres
+        ? `ends_at <= ${nowExpression}`
+        : `julianday(ends_at) <= julianday(${nowExpression})`}
+       RETURNING id`,
+      [auction.id]
+    );
+    if (!claim.rows.length) continue;
+
     const { rows: winnerRows } = await db.query(
       `SELECT b.buyer_id, b.amount,
               u.stellar_public_key AS buyer_wallet,
@@ -31,9 +44,13 @@ async function closeExpiredAuctions() {
     const winner = winnerRows[0];
 
     if (!winner) {
-      await db.query("UPDATE auctions SET status = 'cancelled' WHERE id = $1", [auction.id]);
+      await db.query(
+        `UPDATE auctions SET status = 'settled', closed_at = ${nowExpression}
+         WHERE id = $1 AND status = 'settling'`,
+        [auction.id]
+      );
 
-      logger.info(`[auctionCron] Auction #${auction.id} cancelled (no bids)`);
+      logger.info(`[auctionCron] Auction #${auction.id} settled (no bids)`);
       continue;
     }
 
@@ -45,8 +62,8 @@ async function closeExpiredAuctions() {
     if (!reserveMet) {
       await db.query(
         `UPDATE auctions
-         SET status = 'ended_no_sale', winner_notified = true
-         WHERE id = $1`,
+         SET status = 'settled', winner_notified = 1, closed_at = ${nowExpression}
+         WHERE id = $1 AND status = 'settling'`,
         [auction.id]
       );
 
@@ -65,84 +82,64 @@ async function closeExpiredAuctions() {
       }
 
       logger.info(
-        `[auctionCron] Auction #${auction.id} ended_no_sale (reserve not met)`
+        `[auctionCron] Auction #${auction.id} settled without a sale (reserve not met)`
       );
       continue;
     }
 
     try {
-      // Claim the auction before touching Stellar. FOR UPDATE in the bid path
-      // prevents bid races; this conditional claim prevents settlement races
-      // between concurrent cron workers.
-      if (db.isPostgres) {
-        const claim = await db.query(
-          `UPDATE auctions SET winner_notified = 2
-           WHERE id = $1 AND status = 'active' AND COALESCE(winner_notified, 0) = 0
-           RETURNING id`, [auction.id]
-        );
-        if (!claim.rows.length) continue;
+      const { rows: insertedOrders } = await db.query(
+        `INSERT INTO orders (buyer_id, product_id, quantity, total_price, status, auction_id)
+         VALUES ($1, $2, 1, $3, 'pending', $4)
+         ON CONFLICT (auction_id) DO NOTHING
+         RETURNING id, buyer_id, product_id, total_price`,
+        [winner.buyer_id, auction.product_id, winner.amount, auction.id]
+      );
+      const { rows: orderRows } = insertedOrders.length
+        ? { rows: insertedOrders }
+        : await db.query(
+            `SELECT id, buyer_id, product_id, total_price
+             FROM orders WHERE auction_id = $1`,
+            [auction.id]
+          );
+      const order = orderRows[0];
+      if (
+        !order ||
+        Number(order.buyer_id) !== Number(winner.buyer_id) ||
+        Number(order.product_id) !== Number(auction.product_id) ||
+        Number(order.total_price) !== Number(winner.amount)
+      ) {
+        throw new Error(`Auction #${auction.id} has an inconsistent settlement order`);
       }
-      const txHash = await sendPayment({
+
+      const timeoutDays = parseInt(process.env.SOROBAN_ESCROW_TIMEOUT_DAYS || '14', 10);
+      const timeoutUnix = Math.floor(Date.now() / 1000) + timeoutDays * 24 * 60 * 60;
+      const result = await invokeEscrowContract({
+        action: 'deposit',
         senderSecret: await decryptUserSecretKey(winner.buyer_secret),
-        receiverPublicKey: auction.farmer_wallet,
+        orderId: order.id,
+        buyerPublicKey: winner.buyer_wallet,
+        farmerPublicKey: auction.farmer_wallet,
         amount: winner.amount,
-        memo: `Auction#${auction.id}`,
+        timeoutUnix,
       });
+      const txHash = result.txHash;
 
-      if (db.isPostgres) {
-        await db.query(
-          `UPDATE auctions
-           SET status = 'ended',
-               winner_id = $1,
-               winner_notified = 1,
-               closed_at = NOW()
-           WHERE id = $2 AND (winner_notified = 2 OR winner_notified = 0)`,
-          [winner.buyer_id, auction.id]
-        );
-
-        await db.query(
-          `INSERT INTO orders
-           (buyer_id, product_id, quantity, total_price, status, stellar_tx_hash)
-           VALUES ($1, $2, 1, $3, 'paid', $4)`,
-          [winner.buyer_id, auction.product_id, winner.amount, txHash]
-        );
-      } else {
-        db.prepare(
-          `UPDATE auctions
-           SET status = 'ended',
-               winner_id = ?,
-               winner_notified = 1,
-               closed_at = datetime('now')
-           WHERE id = ?`
-        ).run(winner.buyer_id, auction.id);
-
-        db.prepare(
-          `INSERT INTO orders
-           (buyer_id, product_id, quantity, total_price, status, stellar_tx_hash)
-           VALUES (?, ?, 1, ?, 'paid', ?)`
-        ).run(
-          winner.buyer_id,
-          auction.product_id,
-          winner.amount,
-          txHash
-        );
-      }
       await db.query(
+        `UPDATE orders
+         SET status = 'paid', stellar_tx_hash = $1, escrow_balance_id = $2,
+             escrow_status = 'funded', timeout_unix = $3
+         WHERE id = $4`,
+        [txHash, `soroban:${order.id}`, timeoutUnix, order.id]
+      );
+      const settled = await db.query(
         `UPDATE auctions
-         SET status = 'ended',
-             winner_id = $1,
-             winner_notified = true,
+         SET status = 'settled', winner_id = $1, winner_notified = 1,
              closed_at = ${nowExpression}
-         WHERE id = $2`,
+         WHERE id = $2 AND status = 'settling'`,
         [winner.buyer_id, auction.id]
       );
-
-      await db.query(
-        `INSERT INTO orders
-         (buyer_id, product_id, quantity, total_price, status, stellar_tx_hash)
-         VALUES ($1, $2, 1, $3, 'paid', $4)`,
-        [winner.buyer_id, auction.product_id, winner.amount, txHash]
-      );
+      if (!settled.rowCount) throw new Error(`Auction #${auction.id} settlement claim was lost`);
 
       await mailer
         .sendAuctionWinnerEmail({ winner, auction, txHash })
@@ -157,14 +154,12 @@ async function closeExpiredAuctions() {
         .catch(() => {});
 
       logger.info(
-        `[auctionCron] Auction #${auction.id} ended. Winner: ${winner.buyer_id} TX: ${txHash}`
+        `[auctionCron] Auction #${auction.id} settled. Winner: ${winner.buyer_id} TX: ${txHash}`
       );
     } catch (e) {
       logger.error(
-        `[auctionCron] Auction #${auction.id} payment failed: ${e.message}`
+        `[auctionCron] Auction #${auction.id} settlement failed and remains settling: ${e.message}`
       );
-
-      await db.query("UPDATE auctions SET status = 'cancelled' WHERE id = $1", [auction.id]);
     }
   }
 }
