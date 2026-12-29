@@ -8,42 +8,18 @@ const requireEmailVerified = require('../middleware/requireEmailVerified');
 const { err } = require('../middleware/error');
 const logger = require('../logger');
 
-const MIN_MINUTES = parseInt(process.env.MIN_AUCTION_DURATION_MINUTES ?? '5', 10);
-const ANTI_SNIPE_WINDOW_MS = parseInt(process.env.AUCTION_ANTI_SNIPE_WINDOW_MS || String(5 * 60 * 1000), 10);
-const ANTI_SNIPE_EXTENSION_MS = parseInt(process.env.AUCTION_ANTI_SNIPE_EXTENSION_MS || String(5 * 60 * 1000), 10);
-
-function validateBody(schema) {
-  return (req, res, next) => {
-    const result = schema.safeParse(req.body);
-    if (!result.success) {
-      const msg = result.error.issues[0]?.message || 'Validation error';
-      return err(res, 400, msg, 'validation_error');
-    }
-    req.body = result.data;
-    next();
-  };
-}
-
-const createAuctionSchema = z.object({
-  product_id:    z.coerce.number().int().positive(),
-  start_price:   z.coerce.number().positive(),
-  reserve_price: z.coerce.number().positive().optional(),
-  min_increment: z.coerce.number().min(0).optional().default(0),
-  ends_at: z.string().datetime({ offset: true }).refine(
-    (v) => new Date(v) >= new Date(Date.now() + MIN_MINUTES * 60 * 1000),
-    `ends_at must be at least ${MIN_MINUTES} minutes in the future`
-  ),
-});
-
-const bidSchema = z.object({
-  amount: z.coerce.number().positive('amount must be a positive number'),
-});
-
 // ── POST /api/auctions ────────────────────────────────────────────────────────
 router.post('/', auth, requireEmailVerified, validate.auction, async (req, res) => {
   if (req.user.role !== 'farmer') return err(res, 403, 'Farmers only', 'forbidden');
 
-  const { product_id, start_price, reserve_price, min_increment, ends_at } = req.body;
+  const {
+    product_id,
+    start_price,
+    reserve_price,
+    min_increment,
+    anti_snipe_minutes,
+    ends_at,
+  } = req.body;
 
   try {
     const { rows: products } = await db.query(
@@ -53,16 +29,25 @@ router.post('/', auth, requireEmailVerified, validate.auction, async (req, res) 
     if (!products.length) return err(res, 404, 'Product not found or not yours', 'not_found');
 
     const { rows: existing } = await db.query(
-      `SELECT id FROM auctions WHERE product_id = $1 AND status = 'active'`,
+      `SELECT id FROM auctions WHERE product_id = $1 AND status = 'open'`,
       [product_id]
     );
     if (existing.length)
       return err(res, 409, 'An active auction already exists for this product', 'conflict');
 
     const { rows } = await db.query(
-      `INSERT INTO auctions (product_id, farmer_id, start_price, reserve_price, min_increment, ends_at)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-      [product_id, req.user.id, start_price, reserve_price ?? null, min_increment, ends_at]
+      `INSERT INTO auctions
+       (product_id, farmer_id, start_price, reserve_price, min_increment, anti_snipe_minutes, ends_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      [
+        product_id,
+        req.user.id,
+        start_price,
+        reserve_price ?? null,
+        min_increment,
+        anti_snipe_minutes,
+        ends_at,
+      ]
     );
 
     const auctionId = rows[0]?.id;
@@ -78,7 +63,7 @@ router.post('/', auth, requireEmailVerified, validate.auction, async (req, res) 
 router.get('/', async (_req, res) => {
   try {
     const { rows } = await db.query(
-      `SELECT a.id, a.start_price, a.reserve_price, a.min_increment, a.current_bid,
+      `SELECT a.id, a.start_price, a.reserve_price, a.min_increment, a.anti_snipe_minutes, a.current_bid,
               a.status, a.ends_at, a.created_at,
               p.name AS product_name, p.description, p.unit,
               u.name AS farmer_name,
@@ -87,7 +72,7 @@ router.get('/', async (_req, res) => {
        JOIN products p ON a.product_id = p.id
        JOIN users    u ON a.farmer_id  = u.id
        LEFT JOIN bids b ON b.auction_id = a.id
-       WHERE a.status = 'active' AND a.ends_at > $1
+       WHERE a.status = 'open' AND a.ends_at > $1
        GROUP BY a.id, p.name, p.description, p.unit, u.name
        ORDER BY a.ends_at ASC`,
       [new Date().toISOString()]
@@ -103,7 +88,7 @@ router.get('/', async (_req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const { rows } = await db.query(
-      `SELECT a.id, a.start_price, a.reserve_price, a.min_increment, a.current_bid,
+      `SELECT a.id, a.start_price, a.reserve_price, a.min_increment, a.anti_snipe_minutes, a.current_bid,
               a.status, a.ends_at, a.closed_at, a.created_at,
               p.name AS product_name, p.description, p.unit,
               u.name AS farmer_name,
@@ -173,7 +158,7 @@ async function placeBidPostgres({ auctionId, buyerId, amount }) {
     // Lock the auction row for the duration of this transaction
     const { rows } = await client.query(
       `SELECT id, status, ends_at, start_price, current_bid, highest_bidder_id,
-              min_increment, reserve_price, farmer_id
+              min_increment, anti_snipe_minutes, reserve_price, farmer_id
        FROM auctions WHERE id = $1 FOR UPDATE`,
       [auctionId]
     );
@@ -184,14 +169,28 @@ async function placeBidPostgres({ auctionId, buyerId, amount }) {
       return validation;
     }
 
-    await client.query('INSERT INTO bids (auction_id, buyer_id, amount) VALUES ($1, $2, $3)', [
-      auctionId,
-      buyerId,
-      amount,
-    ]);
+    const { rowCount } = await client.query(
+      `UPDATE auctions
+       SET current_bid = $1,
+           highest_bidder_id = $2,
+           ends_at = CASE
+             WHEN anti_snipe_minutes > 0
+               AND ends_at <= NOW() + (anti_snipe_minutes * INTERVAL '1 minute')
+             THEN ends_at + (anti_snipe_minutes * INTERVAL '1 minute')
+             ELSE ends_at
+           END
+       WHERE id = $3 AND status = 'open'
+         AND ends_at > NOW() AND ends_at > clock_timestamp()`,
+      [amount, buyerId, auctionId]
+    );
+    if (!rowCount) {
+      await client.query('ROLLBACK');
+      return fail(409, 'Auction has closed', 'auction_closed');
+    }
+
     await client.query(
-      'UPDATE auctions SET current_bid = $1, highest_bidder_id = $2, ends_at = CASE WHEN ends_at <= $4 THEN $5 ELSE ends_at END WHERE id = $3',
-      [amount, buyerId, auctionId, new Date(Date.now() + ANTI_SNIPE_WINDOW_MS).toISOString(), new Date(Date.now() + ANTI_SNIPE_EXTENSION_MS).toISOString()]
+      'INSERT INTO bids (auction_id, buyer_id, amount) VALUES ($1, $2, $3)',
+      [auctionId, buyerId, amount]
     );
 
     await client.query('COMMIT');
@@ -205,31 +204,40 @@ async function placeBidPostgres({ auctionId, buyerId, amount }) {
 }
 
 async function placeBidSqlite({ auctionId, buyerId, amount }) {
-  // Single-writer SQLite: use an optimistic conditional UPDATE instead of a held transaction
-  const { rows } = await db.query(
-    `SELECT id, status, ends_at, start_price, current_bid, highest_bidder_id,
-            min_increment, reserve_price, farmer_id
-     FROM auctions WHERE id = $1`,
-    [auctionId]
-  );
-  const auction = rows[0];
+  return db.withTransaction(async (tx) => {
+    const { rows } = await tx.query(
+      `SELECT id, status, ends_at, start_price, current_bid, highest_bidder_id,
+              min_increment, anti_snipe_minutes, reserve_price, farmer_id
+       FROM auctions WHERE id = $1`,
+      [auctionId]
+    );
+    const auction = rows[0];
 
-  const validation = validateBidRules(auction, buyerId, amount);
-  if (!validation.ok) return validation;
+    const validation = validateBidRules(auction, buyerId, amount);
+    if (!validation.ok) return validation;
 
-  const upd = await db.query(
-    `UPDATE auctions SET current_bid = $1, highest_bidder_id = $2, ends_at = CASE WHEN ends_at <= $5 THEN $6 ELSE ends_at END
-     WHERE id = $3 AND COALESCE(current_bid, -1) = COALESCE($4, -1)`,
-    [amount, buyerId, auctionId, auction.current_bid, new Date(Date.now() + ANTI_SNIPE_WINDOW_MS).toISOString(), new Date(Date.now() + ANTI_SNIPE_EXTENSION_MS).toISOString()]
-  );
-  if (!upd.rowCount) return fail(409, 'Bid superseded, please retry', 'bid_conflict');
+    const { rowCount } = await tx.query(
+      `UPDATE auctions
+       SET current_bid = $1,
+           highest_bidder_id = $2,
+           ends_at = CASE
+             WHEN anti_snipe_minutes > 0
+               AND julianday(ends_at) <= julianday('now', '+' || anti_snipe_minutes || ' minutes')
+             THEN datetime(ends_at, '+' || anti_snipe_minutes || ' minutes')
+             ELSE ends_at
+           END
+       WHERE id = $3 AND status = 'open' AND julianday(ends_at) > julianday('now')
+         AND COALESCE(current_bid, -1) = COALESCE($4, -1)`,
+      [amount, buyerId, auctionId, auction.current_bid]
+    );
+    if (!rowCount) return fail(409, 'Auction has closed', 'auction_closed');
 
-  await db.query('INSERT INTO bids (auction_id, buyer_id, amount) VALUES ($1, $2, $3)', [
-    auctionId,
-    buyerId,
-    amount,
-  ]);
-  return { success: true };
+    await tx.query(
+      'INSERT INTO bids (auction_id, buyer_id, amount) VALUES ($1, $2, $3)',
+      [auctionId, buyerId, amount]
+    );
+    return { success: true };
+  });
 }
 
 /**
@@ -242,11 +250,11 @@ function validateBidRules(auction, buyerId, amount) {
   if (auction.status === 'cancelled')
     return fail(400, 'Auction has been cancelled', 'auction_cancelled');
 
-  if (auction.status === 'closed') return fail(400, 'Auction has already closed', 'auction_closed');
+  if (auction.status !== 'open')
+    return fail(409, 'Auction has closed', 'auction_closed');
 
-  // Treat past end_time as closed even if the cron hasn't run yet
   if (new Date(auction.ends_at) <= new Date())
-    return fail(400, 'Auction has ended', 'auction_ended');
+    return fail(409, 'Auction has closed', 'auction_closed');
 
   // Bidder eligibility: farmers cannot bid; bidder cannot be the auction owner
   if (auction.farmer_id === buyerId)
@@ -302,10 +310,10 @@ router.patch('/:id/end', auth, async (req, res) => {
   const auction = (await db.query('SELECT * FROM auctions WHERE id = $1', [req.params.id])).rows[0];
   if (!auction) return err(res, 404, 'Auction not found', 'not_found');
   if (auction.farmer_id !== req.user.id) return err(res, 403, 'Forbidden', 'forbidden');
-  if (auction.status !== 'active') return err(res, 400, 'Auction is not active', 'not_active');
+  if (auction.status !== 'open') return err(res, 400, 'Auction is not active', 'not_active');
 
   await db.query(
-    `UPDATE auctions SET status = 'ended', ends_at = CURRENT_TIMESTAMP WHERE id = $1`,
+    `UPDATE auctions SET ends_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'open'`,
     [auction.id]
   );
   res.json({ success: true });

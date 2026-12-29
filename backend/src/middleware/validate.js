@@ -357,7 +357,13 @@ module.exports = {
         start_price: z.coerce.number().positive(),
         reserve_price: z.coerce.number().positive().optional(),
         min_increment: z.coerce.number().nonnegative().optional().default(0),
-        ends_at: z.string().datetime({ offset: true }),
+        anti_snipe_minutes: z.coerce.number().int().nonnegative().optional().default(0),
+        ends_at: z.string().datetime({ offset: true }).refine(
+          (value) =>
+            new Date(value) >=
+            new Date(Date.now() + (parseInt(process.env.MIN_AUCTION_DURATION_MINUTES, 10) || 5) * 60 * 1000),
+          `ends_at must be at least ${parseInt(process.env.MIN_AUCTION_DURATION_MINUTES, 10) || 5} minutes in the future`
+        ),
       })
       .passthrough()
   ),

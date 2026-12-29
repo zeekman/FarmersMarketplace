@@ -21,6 +21,8 @@ jest.mock('../middleware/auth', () => {
   };
 });
 
+jest.mock('../middleware/requireEmailVerified', () => (req, res, next) => next());
+
 // Override the global routes mock to include the auctions router
 jest.mock('../routes', () => {
   const express = require('express');
@@ -43,7 +45,7 @@ const buyer2Token = jwt.sign({ id: 3, role: 'buyer'  }, SECRET);
 describe('validateBidRules', () => {
   const base = {
     id: 1,
-    status: 'active',
+    status: 'open',
     ends_at: new Date(Date.now() + 60_000).toISOString(),
     start_price: 10,
     current_bid: null,
@@ -77,13 +79,14 @@ describe('validateBidRules', () => {
     expect(r.code).toBe('auction_closed');
   });
 
-  it('returns auction_ended when ends_at is in the past', () => {
+  it('returns auction_closed when ends_at is in the past', () => {
     const r = validateBidRules(
       { ...base, ends_at: new Date(Date.now() - 1000).toISOString() },
       2, 15
     );
     expect(r.ok).toBe(false);
-    expect(r.code).toBe('auction_ended');
+    expect(r.code).toBe('auction_closed');
+    expect(r.status).toBe(409);
   });
 
   it('returns forbidden when farmer bids on own auction', () => {
@@ -133,7 +136,7 @@ const activeAuction = {
   min_increment: 0,
   current_bid: null,
   highest_bidder_id: null,
-  status: 'active',
+  status: 'open',
   ends_at: new Date(Date.now() + 3_600_000).toISOString(),
   closed_at: null,
   created_at: new Date().toISOString(),
@@ -148,6 +151,7 @@ describe('POST /api/auctions', () => {
   const body = {
     product_id: 10,
     start_price: 10,
+    anti_snipe_minutes: 5,
     ends_at: new Date(Date.now() + 3_600_000).toISOString(),
   };
 
@@ -165,6 +169,17 @@ describe('POST /api/auctions', () => {
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
     expect(res.body.auctionId).toBe(7);
+    expect(mockDb.query.mock.calls[2][1][5]).toBe(5);
+  });
+
+  it('rejects a negative anti-sniping interval', async () => {
+    const res = await request(app)
+      .post('/api/auctions')
+      .set('Authorization', `Bearer ${farmerToken}`)
+      .send({ ...body, anti_snipe_minutes: -1 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('validation_error');
   });
 
   it('returns 403 when a buyer tries to create an auction', async () => {
@@ -263,19 +278,24 @@ describe('GET /api/auctions/:id', () => {
 });
 
 describe('POST /api/auctions/:id/bid', () => {
-  // SQLite path: db.transaction wraps the bid logic
   beforeEach(() => {
     mockDb.isPostgres = false;
-    // transaction mock: immediately invoke the callback
-    mockDb.transaction.mockImplementation((fn) => () => fn());
+    mockDb.withTransaction = jest.fn((fn) => fn(mockDb));
   });
 
-  it('places a valid bid', async () => {
-    const auctionRow = { ...activeAuction, farmer_id: 1, current_bid: null, min_increment: 0, highest_bidder_id: null };
-    mockDb.prepare
-      .mockReturnValueOnce({ get: jest.fn().mockReturnValue(auctionRow) }) // SELECT auction
-      .mockReturnValueOnce({ run: jest.fn() })                              // INSERT bid
-      .mockReturnValueOnce({ run: jest.fn() });                             // UPDATE auction
+  it('extends the end time by the auction-specific anti-sniping interval', async () => {
+    const auctionRow = {
+      ...activeAuction,
+      farmer_id: 1,
+      current_bid: null,
+      min_increment: 0,
+      anti_snipe_minutes: 5,
+      highest_bidder_id: null,
+    };
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [auctionRow], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 });
 
     const res = await request(app)
       .post('/api/auctions/1/bid')
@@ -285,6 +305,28 @@ describe('POST /api/auctions/:id/bid', () => {
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.currentBid).toBe(15);
+    expect(mockDb.query.mock.calls[1][0]).toContain("julianday(ends_at) > julianday('now')");
+    expect(mockDb.query.mock.calls[1][0]).toContain("anti_snipe_minutes || ' minutes'");
+  });
+
+  it('returns 409 auction_closed when the auction reaches its end during bid processing', async () => {
+    const auctionRow = {
+      ...activeAuction,
+      farmer_id: 1,
+      ends_at: new Date(Date.now() + 60_000).toISOString(),
+    };
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [auctionRow], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 });
+
+    const res = await request(app)
+      .post('/api/auctions/1/bid')
+      .set('Authorization', `Bearer ${buyerToken}`)
+      .send({ amount: 15 });
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('auction_closed');
+    expect(mockDb.query.mock.calls[1][0]).toMatch(/ends_at.*julianday\('now'\)/);
   });
 
   it('returns 403 when a farmer tries to bid', async () => {
@@ -318,7 +360,7 @@ describe('POST /api/auctions/:id/bid', () => {
   });
 
   it('returns 404 when auction does not exist', async () => {
-    mockDb.prepare.mockReturnValueOnce({ get: jest.fn().mockReturnValue(undefined) });
+    mockDb.query.mockResolvedValueOnce({ rows: [], rowCount: 0 });
     const res = await request(app)
       .post('/api/auctions/999/bid')
       .set('Authorization', `Bearer ${buyerToken}`)
@@ -329,7 +371,7 @@ describe('POST /api/auctions/:id/bid', () => {
 
   it('returns 400 when bid is too low', async () => {
     const auctionRow = { ...activeAuction, farmer_id: 1, current_bid: 20, min_increment: 0, highest_bidder_id: null };
-    mockDb.prepare.mockReturnValueOnce({ get: jest.fn().mockReturnValue(auctionRow) });
+    mockDb.query.mockResolvedValueOnce({ rows: [auctionRow], rowCount: 1 });
     const res = await request(app)
       .post('/api/auctions/1/bid')
       .set('Authorization', `Bearer ${buyerToken}`)
@@ -340,7 +382,7 @@ describe('POST /api/auctions/:id/bid', () => {
 
   it('returns 400 when bid is below min_increment', async () => {
     const auctionRow = { ...activeAuction, farmer_id: 1, current_bid: 20, min_increment: 5, highest_bidder_id: null };
-    mockDb.prepare.mockReturnValueOnce({ get: jest.fn().mockReturnValue(auctionRow) });
+    mockDb.query.mockResolvedValueOnce({ rows: [auctionRow], rowCount: 1 });
     const res = await request(app)
       .post('/api/auctions/1/bid')
       .set('Authorization', `Bearer ${buyerToken}`)
@@ -351,7 +393,7 @@ describe('POST /api/auctions/:id/bid', () => {
 
   it('returns 400 when buyer is already the highest bidder', async () => {
     const auctionRow = { ...activeAuction, farmer_id: 1, current_bid: 20, min_increment: 0, highest_bidder_id: 2 };
-    mockDb.prepare.mockReturnValueOnce({ get: jest.fn().mockReturnValue(auctionRow) });
+    mockDb.query.mockResolvedValueOnce({ rows: [auctionRow], rowCount: 1 });
     const res = await request(app)
       .post('/api/auctions/1/bid')
       .set('Authorization', `Bearer ${buyerToken}`)
@@ -365,7 +407,7 @@ describe('POST /api/auctions/:id/bid', () => {
     // so the role check fires first. Test with a buyer whose id matches farmer_id.
     const ownerBuyerToken = jwt.sign({ id: 1, role: 'buyer' }, SECRET);
     const auctionRow = { ...activeAuction, farmer_id: 1, current_bid: null, min_increment: 0, highest_bidder_id: null };
-    mockDb.prepare.mockReturnValueOnce({ get: jest.fn().mockReturnValue(auctionRow) });
+    mockDb.query.mockResolvedValueOnce({ rows: [auctionRow], rowCount: 1 });
     const res = await request(app)
       .post('/api/auctions/1/bid')
       .set('Authorization', `Bearer ${ownerBuyerToken}`)
@@ -377,20 +419,14 @@ describe('POST /api/auctions/:id/bid', () => {
 
 // ─── closeExpiredAuctions (cron job) ─────────────────────────────────────────
 
-jest.mock('../utils/mailer', () => ({
-  sendAuctionWinnerEmail: jest.fn().mockResolvedValue(undefined),
-  sendAuctionSaleEmail: jest.fn().mockResolvedValue(undefined),
-  sendAuctionNoSaleEmail: jest.fn().mockResolvedValue(undefined),
-}));
-
-jest.mock('../utils/stellar', () => ({
-  sendPayment: jest.fn(),
+jest.mock('../utils/crypto', () => ({
+  decryptUserSecretKey: jest.fn((secret) => secret),
 }));
 
 describe('closeExpiredAuctions', () => {
   const { closeExpiredAuctions } = require('../jobs/auctionCron');
   const mailer = require('../utils/mailer');
-  const { sendPayment } = require('../utils/stellar');
+  const { invokeEscrowContract } = require('../utils/stellar');
 
   const expiredAuction = {
     id: 1,
@@ -410,6 +446,12 @@ describe('closeExpiredAuctions', () => {
     buyer_email: 'buyer@example.com',
     buyer_name: 'Buyer Bob',
   };
+  const orderRow = {
+    id: 321,
+    buyer_id: 2,
+    product_id: 10,
+    total_price: 50,
+  };
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -417,19 +459,22 @@ describe('closeExpiredAuctions', () => {
   });
 
   it('creates an order and notifies winner when reserve is met', async () => {
-    sendPayment.mockResolvedValue('TXHASH123');
-
-    mockDb.prepare
-      .mockReturnValueOnce({ all: jest.fn().mockReturnValue([expiredAuction]) }) // expired auctions
-      .mockReturnValueOnce({ get: jest.fn().mockReturnValue(winnerRow) })         // winner bid
-      .mockReturnValueOnce({ run: jest.fn() })                                    // UPDATE auction
-      .mockReturnValueOnce({ run: jest.fn() });                                   // INSERT order
+    invokeEscrowContract.mockResolvedValue({ txHash: 'TXHASH123' });
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [expiredAuction], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: 1 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [winnerRow], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [orderRow], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 });
 
     await closeExpiredAuctions();
 
-    expect(sendPayment).toHaveBeenCalledWith(
-      expect.objectContaining({ amount: 50, memo: 'Auction#1' })
+    expect(invokeEscrowContract).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'deposit', amount: 50, orderId: orderRow.id })
     );
+    expect(mockDb.query.mock.calls[3][0]).toContain('auction_id');
+    expect(mockDb.query.mock.calls[3][0]).toContain('ON CONFLICT (auction_id) DO NOTHING');
     expect(mailer.sendAuctionWinnerEmail).toHaveBeenCalledWith(
       expect.objectContaining({ txHash: 'TXHASH123' })
     );
@@ -443,44 +488,71 @@ describe('closeExpiredAuctions', () => {
     const lowBidWinner = { ...winnerRow, amount: 30 }; // below reserve of 100
     const bidderList = [{ email: 'buyer@example.com', name: 'Buyer Bob' }];
 
-    mockDb.prepare
-      .mockReturnValueOnce({ all: jest.fn().mockReturnValue([auctionWithReserve]) }) // expired auctions
-      .mockReturnValueOnce({ get: jest.fn().mockReturnValue(lowBidWinner) })          // winner bid
-      .mockReturnValueOnce({ run: jest.fn() })                                        // UPDATE ended_no_sale
-      .mockReturnValueOnce({ all: jest.fn().mockReturnValue(bidderList) });           // bidders list
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [auctionWithReserve], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: 1 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [lowBidWinner], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: bidderList, rowCount: 1 });
 
     await closeExpiredAuctions();
 
-    expect(sendPayment).not.toHaveBeenCalled();
+    expect(invokeEscrowContract).not.toHaveBeenCalled();
     expect(mailer.sendAuctionNoSaleEmail).toHaveBeenCalledWith(
       expect.objectContaining({ bidder: bidderList[0] })
     );
   });
 
-  it('cancels auction when there are no bids', async () => {
-    mockDb.prepare
-      .mockReturnValueOnce({ all: jest.fn().mockReturnValue([expiredAuction]) }) // expired auctions
-      .mockReturnValueOnce({ get: jest.fn().mockReturnValue(undefined) })         // no winner
-      .mockReturnValueOnce({ run: jest.fn() });                                   // UPDATE cancelled
+  it('settles auction when there are no bids', async () => {
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [expiredAuction], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: 1 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 });
 
     await closeExpiredAuctions();
 
-    expect(sendPayment).not.toHaveBeenCalled();
+    expect(invokeEscrowContract).not.toHaveBeenCalled();
     expect(mailer.sendAuctionWinnerEmail).not.toHaveBeenCalled();
   });
 
   it('proceeds when reserve_price is null (no reserve)', async () => {
-    sendPayment.mockResolvedValue('TX_NO_RESERVE');
+    invokeEscrowContract.mockResolvedValue({ txHash: 'TX_NO_RESERVE' });
 
-    mockDb.prepare
-      .mockReturnValueOnce({ all: jest.fn().mockReturnValue([{ ...expiredAuction, reserve_price: null }]) })
-      .mockReturnValueOnce({ get: jest.fn().mockReturnValue(winnerRow) })
-      .mockReturnValueOnce({ run: jest.fn() })
-      .mockReturnValueOnce({ run: jest.fn() });
+    mockDb.query
+      .mockResolvedValueOnce({ rows: [{ ...expiredAuction, reserve_price: null }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ id: 1 }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [winnerRow], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [orderRow], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 });
 
     await closeExpiredAuctions();
 
-    expect(sendPayment).toHaveBeenCalled();
+    expect(invokeEscrowContract).toHaveBeenCalled();
     expect(mailer.sendAuctionWinnerEmail).toHaveBeenCalled();
+  });
+
+  it('allows only one of two concurrent cron workers to settle the auction', async () => {
+    invokeEscrowContract.mockResolvedValue({ txHash: 'TXHASH123' });
+    let claims = 0;
+    mockDb.query.mockImplementation(async (sql) => {
+      if (sql.includes('FROM auctions a')) return { rows: [expiredAuction], rowCount: 1 };
+      if (sql.includes("SET status = 'settling'")) {
+        claims += 1;
+        return claims === 1
+          ? { rows: [{ id: 1 }], rowCount: 1 }
+          : { rows: [], rowCount: 0 };
+      }
+      if (sql.includes('FROM bids b')) return { rows: [winnerRow], rowCount: 1 };
+      if (sql.includes('INSERT INTO orders')) return { rows: [orderRow], rowCount: 1 };
+      return { rows: [], rowCount: 1 };
+    });
+
+    await Promise.all([closeExpiredAuctions(), closeExpiredAuctions()]);
+
+    expect(claims).toBe(2);
+    expect(invokeEscrowContract).toHaveBeenCalledTimes(1);
+    expect(mockDb.query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO orders'))).toHaveLength(1);
   });
 });
