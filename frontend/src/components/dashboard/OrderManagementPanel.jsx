@@ -6,6 +6,7 @@
  * and return-request approval/rejection handling.
  */
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import DisputeDetail from '../disputes/DisputeDetail';
 
@@ -150,6 +151,9 @@ export default function OrderManagementPanel({
                     {o.quantity} units · {parseFloat(o.total_price).toFixed(2)} XLM · by{' '}
                     {o.buyer_name}
                   </div>
+                  <Link to={`/messages?to=${encodeURIComponent(o.buyer_id)}&order=${encodeURIComponent(o.id)}`} style={{ fontSize: 13, color: '#2d6a4f' }}>
+                    {t('inbox.messageBuyer')}
+                  </Link>
                   {o.address_label && (
                     <div style={s.address}>
                       📍 {o.address_label}: {o.address_street}, {o.address_city},{' '}

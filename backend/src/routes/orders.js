@@ -1196,7 +1196,7 @@ router.get('/', auth, async (req, res) => {
   const total = parseInt(countRows[0].count, 10);
 
   const { rows: data } = await db.query(
-    `SELECT o.*, p.name as product_name, p.unit, p.is_preorder, p.preorder_delivery_date, u.name as farmer_name,
+    `SELECT o.*, p.name as product_name, p.unit, p.is_preorder, p.preorder_delivery_date, p.farmer_id, u.name as farmer_name,
             hb.batch_code as harvest_batch_code, hb.harvest_date as harvest_batch_date, hb.notes as harvest_batch_notes,
             a.label as address_label, a.street as address_street, a.city as address_city,
             a.country as address_country, a.postal_code as address_postal_code,

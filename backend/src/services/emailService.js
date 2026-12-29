@@ -31,7 +31,6 @@ async function sendPasswordResetEmail(email, token) {
 }
 
 async function sendAllSessionsRevokedEmail(email) {
-async function sendTwoFactorDisabledEmail(email) {
   if (!smtpConfigured()) return;
   return sendWithRetry(
     {
@@ -44,7 +43,12 @@ async function sendTwoFactorDisabledEmail(email) {
   );
 }
 
-module.exports = { sendVerificationEmail, sendPasswordResetEmail, sendAllSessionsRevokedEmail };
+async function sendTwoFactorDisabledEmail(email) {
+  if (!smtpConfigured()) return;
+  return sendWithRetry(
+    {
+      from: process.env.SMTP_FROM || process.env.SMTP_USER,
+      to: email,
       subject: "2FA was disabled on your account",
       text:
         "Two-factor authentication was disabled on your Farmers Marketplace account and your other sessions were signed out.\n\n" +
@@ -54,4 +58,9 @@ module.exports = { sendVerificationEmail, sendPasswordResetEmail, sendAllSession
   );
 }
 
-module.exports = { sendVerificationEmail, sendPasswordResetEmail, sendTwoFactorDisabledEmail };
+module.exports = {
+  sendVerificationEmail,
+  sendPasswordResetEmail,
+  sendAllSessionsRevokedEmail,
+  sendTwoFactorDisabledEmail,
+};

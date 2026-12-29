@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { Helmet } from 'react-helmet-async';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 import { api, newIdempotencyKey } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { SkeletonOrderRow } from '../components/SkeletonLoaders';
@@ -178,6 +179,7 @@ function StatusTimeline({ status }) {
 const ORDERS_PAGE_SIZE = 20;
 
 export default function Orders() {
+  const { t } = useTranslation();
   const { explorerUrl } = useNetwork();
   const [allOrders, setAllOrders] = useState([]);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -721,6 +723,12 @@ export default function Orders() {
                       <div style={s.meta}>
                         {o.quantity} {o.unit} &nbsp;·&nbsp; from {o.farmer_name}
                       </div>
+                      <Link
+                        to={`/messages?to=${encodeURIComponent(o.farmer_id)}&order=${encodeURIComponent(o.id)}`}
+                        style={{ fontSize: 13, color: '#2d6a4f' }}
+                      >
+                        {t('inbox.messageFarmer')}
+                      </Link>
                       {o.address_label && (
                         <div style={s.address}>
                           📍 {o.address_label}: {o.address_street}, {o.address_city},{' '}

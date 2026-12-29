@@ -133,6 +133,11 @@ export function AuthProvider({ children }) {
     broadcastAuth(`login:${userData.id}`);
   }
 
+  /** Merges a partial profile change into the signed-in user. */
+  function updateUser(patch) {
+    setUser((prev) => (prev ? { ...prev, ...patch } : prev));
+  }
+
   async function logout() {
     try {
       await api.unsubscribePush().catch(() => {});
@@ -150,7 +155,7 @@ export function AuthProvider({ children }) {
   }
 
   return (
-    <AuthContext.Provider value={{ user, login, logout, loading }}>
+    <AuthContext.Provider value={{ user, login, logout, updateUser, loading }}>
       {children}
     </AuthContext.Provider>
   );

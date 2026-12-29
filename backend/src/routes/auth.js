@@ -22,7 +22,6 @@ const { createPerIpRateLimiter } = require('../middleware/rateLimitPerUser');
 const { csrfTokenHandler, generateCsrfToken } = require('../middleware/csrf');
 const { encrypt } = require('../utils/crypto');
 const { issueVerificationToken } = require('../services/emailVerificationService');
-const { sendVerificationEmail, sendAllSessionsRevokedEmail } = require('../services/emailService');
 const { sendVerificationEmail, sendTwoFactorDisabledEmail } = require('../services/emailService');
 const { verifySecondFactor } = require('../utils/twoFactor');
 const { writeAuditLog } = require('../utils/auditLog');
@@ -89,6 +88,11 @@ async function decryptMnemonic(encryptedHex, password) {
   }
 }
 
+// True while the account has a stored seed phrase whose backup was never confirmed (#1907).
+function needsSeedBackup(user) {
+  return Boolean(user.stellar_mnemonic) && !user.seed_backup_confirmed_at;
+}
+
 const COOKIE_OPTIONS = {
   httpOnly: true,
   secure: process.env.NODE_ENV === 'production',
@@ -120,19 +124,28 @@ function hashToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-async function storeRefreshToken(userId, rawToken, familyId = null) {
+// Coarse client details shown in the session list: never the full IP address.
+function clientInfo(req) {
+  const ip = String(req.ip || '').replace(/^::ffff:/, '');
+  let ipPrefix = null;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) ipPrefix = `${ip.split('.').slice(0, 3).join('.')}.x`;
+  else if (ip.includes(':')) ipPrefix = `${ip.split('::')[0].split(':').slice(0, 3).join(':')}::`;
+  return { userAgent: String(req.get('user-agent') || '').slice(0, 300) || null, ipPrefix };
+}
+
+async function storeRefreshToken(userId, rawToken, req) {
   const hash = hashToken(rawToken);
-  const family = familyId || hash; // new family starts with its own hash as ID
+  const { userAgent, ipPrefix } = clientInfo(req);
+  // A new family starts with its own hash as ID.
   const expiresAt = new Date(Date.now() + REFRESH_TOKEN_TTL).toISOString();
   await db.query(
-    'INSERT INTO refresh_tokens (user_id, token_hash, expires_at, family_id, used, revoked_at, replaced_by) VALUES ($1, $2, $3, $4, 0, NULL, NULL)',
-    [userId, hash, expiresAt, family]
+    'INSERT INTO refresh_tokens (user_id, token_hash, expires_at, family_id, used, revoked_at, replaced_by, user_agent, ip_prefix) VALUES ($1, $2, $3, $4, 0, NULL, NULL, $5, $6)',
+    [userId, hash, expiresAt, hash, userAgent, ipPrefix]
   );
-  return family;
 }
 
 // Returns { newToken, familyId } on success, { reuse: true, userId, familyId } on replay, null on expired/not-found.
-async function rotateRefreshToken(userId, oldRawToken) {
+async function rotateRefreshToken(userId, oldRawToken, req) {
   const oldHash = hashToken(oldRawToken);
   const { rows } = await db.query('SELECT * FROM refresh_tokens WHERE token_hash = $1 AND user_id = $2', [oldHash, userId]);
   const existing = rows[0];
@@ -153,7 +166,8 @@ async function rotateRefreshToken(userId, oldRawToken) {
     await db.query('UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP) WHERE user_id = $1 AND family_id = $2', [userId, existing.family_id]);
     return { reuse: true, userId, familyId: existing.family_id };
   }
-  const inserted = await db.query(`INSERT INTO refresh_tokens (user_id, token_hash, expires_at, family_id, used, revoked_at, replaced_by) VALUES ($1, $2, $3, $4, 0, NULL, NULL) RETURNING id`, [userId, newHash, newExpiresAt, existing.family_id]);
+  const { userAgent, ipPrefix } = clientInfo(req);
+  const inserted = await db.query(`INSERT INTO refresh_tokens (user_id, token_hash, expires_at, family_id, used, revoked_at, replaced_by, user_agent, ip_prefix) VALUES ($1, $2, $3, $4, 0, NULL, NULL, $5, $6) RETURNING id`, [userId, newHash, newExpiresAt, existing.family_id, userAgent, ipPrefix]);
   await db.query('UPDATE refresh_tokens SET replaced_by = $1 WHERE id = $2', [inserted.rows?.[0]?.id || null, existing.id]);
   return { newToken: newRawToken, familyId: existing.family_id };
 }
@@ -242,12 +256,12 @@ router.post('/register', registerRateLimit, validate.register, async (req, res) 
     }
     const accessToken = signAccessToken({ id: userId, role });
     const rawRefresh = generateRefreshToken();
-    await storeRefreshToken(userId, rawRefresh);
+    await storeRefreshToken(userId, rawRefresh, req);
 
     res.cookie('refreshToken', rawRefresh, COOKIE_OPTIONS);
     res.json({
       token: accessToken,
-      user: { id: userId, name, email, role, publicKey: wallet.publicKey, referralCode },
+      user: { id: userId, name, email, role, publicKey: wallet.publicKey, referralCode, needsSeedBackup: true },
     });
   } catch (e) {
     if (e.message.includes('UNIQUE') || e.code === '23505')
@@ -292,7 +306,7 @@ router.post('/register', registerRateLimit, validate.register, async (req, res) 
 router.post('/login', loginRateLimit, validate.login, async (req, res) => {
   const { email, password } = req.body;
   const { rows } = await db.query(
-    'SELECT id, name, email, password, role, stellar_public_key FROM users WHERE email = $1',
+    'SELECT id, name, email, password, role, stellar_public_key, stellar_mnemonic, seed_backup_confirmed_at FROM users WHERE email = $1',
     [email]
   );
   const user = rows[0];
@@ -308,7 +322,7 @@ router.post('/login', loginRateLimit, validate.login, async (req, res) => {
   }
   const accessToken = signAccessToken({ id: user.id, role: user.role });
   const rawRefresh = generateRefreshToken();
-  await storeRefreshToken(user.id, rawRefresh);
+  await storeRefreshToken(user.id, rawRefresh, req);
 
   // #836: set the refresh token before rotating the CSRF cookie so the refresh token
   // remains the first Set-Cookie entry in the response and clients can persist it reliably.
@@ -324,6 +338,7 @@ router.post('/login', loginRateLimit, validate.login, async (req, res) => {
       email: user.email,
       role: user.role,
       publicKey: user.stellar_public_key,
+      needsSeedBackup: needsSeedBackup(user),
     },
   });
 });
@@ -374,7 +389,7 @@ router.post('/refresh', async (req, res) => {
     return res.status(401).json({ error: 'Refresh token expired' });
   }
 
-  const result = await rotateRefreshToken(stored.user_id, rawToken);
+  const result = await rotateRefreshToken(stored.user_id, rawToken, req);
   if (!result) return res.status(401).json({ error: 'Invalid refresh token' });
 
   if (result.reuse) {
@@ -422,11 +437,12 @@ router.post('/refresh', async (req, res) => {
  */
 router.get('/me', auth, async (req, res) => {
   const { rows } = await db.query(
-    'SELECT id, name, email, role, stellar_public_key AS publicKey, referral_code AS referralCode FROM users WHERE id = $1',
+    'SELECT id, name, email, role, stellar_public_key AS publicKey, referral_code AS referralCode, stellar_mnemonic, seed_backup_confirmed_at FROM users WHERE id = $1',
     [req.user.id]
   );
   if (!rows[0]) return err(res, 404, 'User not found', 'not_found');
-  res.json(rows[0]);
+  const { stellar_mnemonic, seed_backup_confirmed_at, ...profile } = rows[0];
+  res.json({ ...profile, needsSeedBackup: needsSeedBackup({ stellar_mnemonic, seed_backup_confirmed_at }) });
 });
 
 // GET /api/auth/stream-token — mints a short-lived, stream-scoped token for
@@ -507,6 +523,66 @@ router.post('/logout', async (req, res) => {
   }
   res.clearCookie('refreshToken', { path: '/api/v1/auth' });
   res.json({ ok: true });
+});
+
+async function currentFamilyId(req) {
+  const rawToken = req.cookies?.refreshToken;
+  if (!rawToken) return null;
+  const { rows } = await db.query(
+    'SELECT family_id FROM refresh_tokens WHERE token_hash = $1 AND user_id = $2',
+    [hashToken(rawToken), req.user.id]
+  );
+  return rows[0]?.family_id ?? null;
+}
+
+// SQLite returns UTC timestamps without a zone; make them unambiguous for the browser.
+function toIso(value) {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2} [\d:.]+$/.test(value)) return `${value.replace(' ', 'T')}Z`;
+  return value;
+}
+
+// GET /api/auth/sessions — one entry per refresh-token family that can still be refreshed (#1903)
+router.get('/sessions', auth, async (req, res) => {
+  const current = await currentFamilyId(req);
+  const { rows } = await db.query(
+    `SELECT t.id, t.family_id, t.user_agent, t.ip_prefix, t.created_at AS last_used_at,
+            (SELECT MIN(f.created_at) FROM refresh_tokens f
+              WHERE f.user_id = t.user_id AND f.family_id = t.family_id) AS created_at
+     FROM refresh_tokens t
+     WHERE t.user_id = $1 AND t.revoked_at IS NULL AND COALESCE(t.used, 0) = 0 AND t.expires_at > $2
+     ORDER BY t.created_at DESC, t.id DESC`,
+    [req.user.id, new Date().toISOString()]
+  );
+  res.json({
+    success: true,
+    data: rows.map(({ family_id: familyId, ...session }) => ({
+      ...session,
+      created_at: toIso(session.created_at),
+      last_used_at: toIso(session.last_used_at),
+      current: familyId === current,
+    })),
+  });
+});
+
+// DELETE /api/auth/sessions — sign out everywhere except the current session
+router.delete('/sessions', auth, requireStepUp2FA, async (req, res) => {
+  const current = await currentFamilyId(req);
+  if (!current) return err(res, 400, 'Current session could not be identified', 'no_current_session');
+  await db.query('DELETE FROM refresh_tokens WHERE user_id = $1 AND family_id != $2', [req.user.id, current]);
+  res.json({ success: true });
+});
+
+// DELETE /api/auth/sessions/:id — the id may have been rotated since it was listed, so revoke its whole family
+router.delete('/sessions/:id', auth, requireStepUp2FA, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (Number.isNaN(id)) return err(res, 400, 'Invalid session ID', 'validation_error');
+  const { rows } = await db.query('SELECT family_id FROM refresh_tokens WHERE id = $1 AND user_id = $2', [
+    id,
+    req.user.id,
+  ]);
+  if (!rows[0]) return err(res, 404, 'Session not found', 'not_found');
+  await db.query('DELETE FROM refresh_tokens WHERE user_id = $1 AND family_id = $2', [req.user.id, rows[0].family_id]);
+  res.json({ success: true });
 });
 
 // POST /api/auth/deactivate — soft-deactivate account (GDPR: PII anonymized after 30 days)
@@ -798,6 +874,16 @@ router.post('/seed-phrase', auth, requireStepUp2FA, validate.confirmPassword, as
   res.json({ mnemonic });
 });
 
+// POST /api/auth/seed-phrase/confirm-backup — records that the user proved they wrote the phrase down.
+// The words are checked in the browser; the phrase itself is never sent here.
+router.post('/seed-phrase/confirm-backup', auth, async (req, res) => {
+  await db.query(
+    'UPDATE users SET seed_backup_confirmed_at = COALESCE(seed_backup_confirmed_at, CURRENT_TIMESTAMP) WHERE id = $1',
+    [req.user.id]
+  );
+  res.json({ success: true });
+});
+
 /**
  * POST /api/auth/recover
  * Recover wallet access from a BIP39 seed phrase.
@@ -839,9 +925,15 @@ router.post('/recover', validate.recover, async (req, res) => {
     ]);
   }
 
+  // Entering the full phrase proves the user has it backed up.
+  await db.query(
+    'UPDATE users SET seed_backup_confirmed_at = COALESCE(seed_backup_confirmed_at, CURRENT_TIMESTAMP) WHERE id = $1',
+    [user.id]
+  );
+
   const accessToken = signAccessToken({ id: user.id, role: user.role });
   const rawRefresh = generateRefreshToken();
-  await storeRefreshToken(user.id, rawRefresh);
+  await storeRefreshToken(user.id, rawRefresh, req);
 
   res.cookie('refreshToken', rawRefresh, COOKIE_OPTIONS);
   res.json({
@@ -852,6 +944,7 @@ router.post('/recover', validate.recover, async (req, res) => {
       email: user.email,
       role: user.role,
       publicKey: user.stellar_public_key,
+      needsSeedBackup: false,
     },
   });
 });
@@ -884,14 +977,14 @@ router.post('/2fa/login', async (req, res) => {
       }
     }
     if (!verified) return err(res, 401, 'Invalid or already-used 2FA code', 'invalid_mfa_code');
-    const { rows: users } = await db.query('SELECT id, name, email, role, stellar_public_key FROM users WHERE id = $1', [payload.id]);
+    const { rows: users } = await db.query('SELECT id, name, email, role, stellar_public_key, stellar_mnemonic, seed_backup_confirmed_at FROM users WHERE id = $1', [payload.id]);
     const user = users[0];
     if (!user) return err(res, 401, 'User not found', 'user_not_found');
     const accessToken = signAccessToken({ id: user.id, role: user.role });
     const rawRefresh = generateRefreshToken();
-    await storeRefreshToken(user.id, rawRefresh);
+    await storeRefreshToken(user.id, rawRefresh, req);
     res.cookie('refreshToken', rawRefresh, COOKIE_OPTIONS);
-    return res.json({ token: accessToken, user: { id: user.id, name: user.name, email: user.email, role: user.role, publicKey: user.stellar_public_key } });
+    return res.json({ token: accessToken, user: { id: user.id, name: user.name, email: user.email, role: user.role, publicKey: user.stellar_public_key, needsSeedBackup: needsSeedBackup(user) } });
   } catch (e) {
     if (e.name === 'TokenExpiredError' || e.name === 'JsonWebTokenError') return err(res, 401, 'Invalid MFA token', 'invalid_mfa_token');
     logger.error('2fa_login_error', { error: e.message });

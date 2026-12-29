@@ -6,7 +6,6 @@ import { useAuth } from '../context/AuthContext';
 import { validateLogin, validateRegister, validatePassword } from '../utils/validation';
 import { getErrorMessage, getFieldErrors } from '../utils/errorMessages';
 import { useTranslation } from 'react-i18next';
-import { PasswordStrength } from '../components/PasswordStrength';
 
 const s = {
   wrap: { minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 },
@@ -272,7 +271,7 @@ export function RegisterPage() {
     try {
       const { token, user } = await api.register({ ...form, ref: refCode });
       login(token, user);
-      navigate(user.role === 'farmer' ? '/dashboard' : '/marketplace');
+      navigate('/backup-phrase');
     } catch (err) {
       setErrors(getFieldErrors(err));
       setFormError(getErrorMessage(err));
