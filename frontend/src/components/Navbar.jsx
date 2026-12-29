@@ -181,19 +181,21 @@ export default function Navbar() {
               </NavLink>
             )}
             {user.role !== 'admin' && <NavLink to="/wallet" style={navLinkStyle} onClick={closeDrawer}>Wallet</NavLink>}
-            <NavLink to="/messages" style={navLinkStyle} onClick={closeDrawer}>Messages</NavLink>
+            <NavLink to="/messages" style={navLinkStyle} onClick={closeDrawer}>
+              Messages
+              {unreadCount > 0 && (
+                <span
+                  role="status"
+                  aria-label={`${unreadCount} unread message${unreadCount !== 1 ? 's' : ''}`}
+                  style={{ background: '#e63946', color: '#fff', borderRadius: 10, padding: '2px 7px', fontSize: 11, fontWeight: 700, minWidth: 18, marginInlineStart: 6, textAlign: 'center' }}
+                >
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              )}
+            </NavLink>
             <NavLink to="/settings" style={navLinkStyle} onClick={closeDrawer}>Settings</NavLink>
             <NotificationBell />
             <span style={{ color: '#d8f3dc', fontSize: 13 }}>{user.name} ({user.role})</span>
-            {unreadCount > 0 && (
-              <span
-                role="status"
-                aria-label={`${unreadCount} unread message${unreadCount !== 1 ? 's' : ''}`}
-                style={{ background: '#e63946', color: '#fff', borderRadius: 10, padding: '2px 7px', fontSize: 11, fontWeight: 700, minWidth: 18, textAlign: 'center' }}
-              >
-                {unreadCount > 99 ? '99+' : unreadCount}
-              </span>
-            )}
             <button style={s.toggleBtn} onClick={toggleTheme} aria-label="Toggle dark mode">
               {theme === 'dark' ? '☀️' : '🌙'}
             </button>

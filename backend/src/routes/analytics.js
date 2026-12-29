@@ -91,6 +91,7 @@ router.get('/farmer/range', async (req, res) => {
   const { rows: daily } = await db.query(
     `SELECT ${day('o.created_at')} as day,
             COALESCE(SUM(o.total_price), 0) as revenue,
+            COALESCE(SUM(o.fiat_total), 0) as revenue_usd,
             COUNT(*) as orders
      FROM orders o JOIN products p ON o.product_id = p.id
      WHERE p.farmer_id = $1 AND o.status = 'paid' AND ${range('o.created_at')}
@@ -124,9 +125,9 @@ router.get('/farmer/range', async (req, res) => {
   const byDay = new Map();
   for (let d = new Date(`${from}T00:00:00Z`); d <= new Date(`${to}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + 1)) {
     const key = d.toISOString().slice(0, 10);
-    byDay.set(key, { day: key, revenue: 0, orders: 0, views: 0 });
+    byDay.set(key, { day: key, revenue: 0, revenue_usd: 0, orders: 0, views: 0 });
   }
-  for (const r of daily) if (byDay.has(r.day)) Object.assign(byDay.get(r.day), { revenue: Number(r.revenue) || 0, orders: Number(r.orders) || 0 });
+  for (const r of daily) if (byDay.has(r.day)) Object.assign(byDay.get(r.day), { revenue: Number(r.revenue) || 0, revenue_usd: Number(r.revenue_usd) || 0, orders: Number(r.orders) || 0 });
   for (const r of dailyViews) if (byDay.has(r.day)) byDay.get(r.day).views = Number(r.views) || 0;
 
   res.json({

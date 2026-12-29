@@ -33,7 +33,7 @@ realtime.subscribe('messages', (event, data) => {
 
 // POST /api/messages — send a message
 router.post('/', auth, messagePerMinuteLimit, messagePerDayLimit, async (req, res) => {
-  const { receiver_id, product_id, content } = req.body;
+  const { receiver_id, product_id, order_id, content } = req.body;
   const sender_id = req.user.id;
 
   if (!receiver_id || !content)
@@ -64,6 +64,18 @@ router.post('/', auth, messagePerMinuteLimit, messagePerDayLimit, async (req, re
   if (sender_id === receiver_id)
     return err(res, 400, 'Cannot send message to yourself', 'validation_error');
 
+  // An order-linked message is only allowed between that order's buyer and farmer (#1905).
+  if (order_id != null) {
+    const { rows: orderRows } = await db.query(
+      `SELECT o.buyer_id, p.farmer_id FROM orders o JOIN products p ON o.product_id = p.id WHERE o.id = $1`,
+      [order_id]
+    );
+    const parties = orderRows[0] ? [String(orderRows[0].buyer_id), String(orderRows[0].farmer_id)] : [];
+    if (!parties.includes(String(sender_id)) || !parties.includes(String(receiver_id))) {
+      return err(res, 403, 'This order is not between you and the recipient', 'forbidden');
+    }
+  }
+
   // BE-38: Authorization check - buyer can only message farmers with active listings or existing orders
   if (req.user.role === 'buyer') {
     const { rows: authRows } = await db.query(
@@ -83,8 +95,8 @@ router.post('/', auth, messagePerMinuteLimit, messagePerDayLimit, async (req, re
 
   try {
     const { rows } = await db.query(
-      'INSERT INTO messages (sender_id, receiver_id, product_id, content) VALUES ($1,$2,$3,$4) RETURNING id',
-      [sender_id, receiver_id, product_id || null, sanitizedContent]
+      'INSERT INTO messages (sender_id, receiver_id, product_id, order_id, content) VALUES ($1,$2,$3,$4,$5) RETURNING id',
+      [sender_id, receiver_id, product_id || null, order_id ?? null, sanitizedContent]
     );
     const { rows: msg } = await db.query('SELECT * FROM messages WHERE id = $1', [rows[0].id]);
     const message = msg[0];
@@ -97,7 +109,16 @@ router.post('/', auth, messagePerMinuteLimit, messagePerDayLimit, async (req, re
   }
 });
 
-// GET /api/messages — conversations sorted by last_message_at DESC (paginated)
+// Narrows a thread to one order: ?order_id=12, or ?order_id=none for messages without an order.
+// Returns null when the parameter is invalid; omitting it keeps the whole thread.
+function orderScope(value, paramIndex) {
+  if (value === undefined) return { sql: '', params: [] };
+  if (value === 'none') return { sql: ' AND order_id IS NULL', params: [] };
+  const id = Number(value);
+  return Number.isInteger(id) ? { sql: ` AND order_id = $${paramIndex}`, params: [id] } : null;
+}
+
+// GET /api/messages — conversations (one per user and order) sorted by last_message_at DESC (paginated)
 router.get('/', auth, async (req, res) => {
   const userId = req.user.id;
   const { page, limit, offset } = parsePagination(req);
@@ -105,9 +126,10 @@ router.get('/', auth, async (req, res) => {
   try {
     // Count total conversations
     const { rows: countRows } = await db.query(
-      `SELECT COUNT(DISTINCT CASE WHEN sender_id = $1 THEN receiver_id ELSE sender_id END) as count
-       FROM messages
-       WHERE sender_id = $1 OR receiver_id = $1`,
+      `SELECT COUNT(*) as count FROM (
+         SELECT MAX(id) FROM messages WHERE sender_id = $1 OR receiver_id = $1
+         GROUP BY CASE WHEN sender_id = $1 THEN receiver_id ELSE sender_id END, order_id
+       ) c`,
       [userId]
     );
     const total = parseInt(countRows[0]?.count || 0, 10);
@@ -117,14 +139,18 @@ router.get('/', auth, async (req, res) => {
          CASE WHEN m.sender_id = $1 THEN m.receiver_id ELSE m.sender_id END as other_user_id,
          u.name as other_user_name, u.avatar_url as other_user_avatar,
          m.content as last_message, m.created_at as last_message_at,
+         m.order_id, p.name as order_product_name, p.image_url as order_image_url,
          (SELECT COUNT(*) FROM messages
           WHERE sender_id = CASE WHEN m.sender_id = $1 THEN m.receiver_id ELSE m.sender_id END
-            AND receiver_id = $1 AND read_at IS NULL) as unread_count
+            AND receiver_id = $1 AND read_at IS NULL
+            AND COALESCE(order_id, 0) = COALESCE(m.order_id, 0)) as unread_count
        FROM messages m
        JOIN users u ON u.id = CASE WHEN m.sender_id = $1 THEN m.receiver_id ELSE m.sender_id END
+       LEFT JOIN orders o ON o.id = m.order_id
+       LEFT JOIN products p ON p.id = o.product_id
        WHERE m.id IN (
          SELECT MAX(id) FROM messages WHERE sender_id = $1 OR receiver_id = $1
-         GROUP BY CASE WHEN sender_id = $1 THEN receiver_id ELSE sender_id END
+         GROUP BY CASE WHEN sender_id = $1 THEN receiver_id ELSE sender_id END, order_id
        )
        ORDER BY m.created_at DESC, m.id DESC
        LIMIT $2 OFFSET $3`,
@@ -224,6 +250,8 @@ router.post('/:conversation_id/read', auth, async (req, res) => {
   const currentUserId = req.user.id;
   const otherUserId = parseInt(req.params.conversation_id, 10);
   if (isNaN(otherUserId)) return err(res, 400, 'Invalid conversation ID', 'validation_error');
+  const scope = orderScope(req.query.order_id, 3);
+  if (!scope) return err(res, 400, 'Invalid order ID', 'validation_error');
 
   // Scope check: verify current user is a participant in this conversation
   const { rows: participantCheck } = await db.query(
@@ -237,8 +265,8 @@ router.post('/:conversation_id/read', auth, async (req, res) => {
   try {
     await db.query(
       `UPDATE messages SET read_at = CURRENT_TIMESTAMP
-       WHERE sender_id = $1 AND receiver_id = $2 AND read_at IS NULL`,
-      [otherUserId, currentUserId]
+       WHERE sender_id = $1 AND receiver_id = $2 AND read_at IS NULL${scope.sql}`,
+      [otherUserId, currentUserId, ...scope.params]
     );
 
     const { rows } = await db.query(
@@ -256,6 +284,8 @@ router.get('/:userId', auth, async (req, res) => {
   const currentUserId = req.user.id;
   const otherUserId = parseInt(req.params.userId, 10);
   if (isNaN(otherUserId)) return err(res, 400, 'Invalid user ID', 'validation_error');
+  const scope = orderScope(req.query.order_id, 5);
+  if (!scope) return err(res, 400, 'Invalid order ID', 'validation_error');
 
   const page = parseInt(req.query.page, 10) || 1;
   const limit = Math.min(parseInt(req.query.limit, 10) || 20, 100);
@@ -265,11 +295,15 @@ router.get('/:userId', auth, async (req, res) => {
     await db.query('SELECT id FROM users WHERE id = $1', [otherUserId]);
     const { rows } = await db.query(
       `SELECT * FROM messages
-       WHERE (sender_id = $1 AND receiver_id = $2) OR (sender_id = $2 AND receiver_id = $1)
+       WHERE ((sender_id = $1 AND receiver_id = $2) OR (sender_id = $2 AND receiver_id = $1))${scope.sql}
        ORDER BY created_at DESC LIMIT $3 OFFSET $4`,
-      [currentUserId, otherUserId, limit, offset]
+      [currentUserId, otherUserId, limit, offset, ...scope.params]
     );
-    res.json({ success: true, data: rows.reverse() });
+    const { rows: blocks } = await db.query(
+      'SELECT id FROM message_blocks WHERE user_id = $1 AND blocked_user_id = $2',
+      [currentUserId, otherUserId]
+    );
+    res.json({ success: true, data: rows.reverse(), blocked: blocks.length > 0 });
   } catch (e) {
     err(res, 500, 'Failed to fetch messages: ' + e.message, 'server_error');
   }

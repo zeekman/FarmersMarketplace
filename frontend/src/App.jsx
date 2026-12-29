@@ -1,20 +1,33 @@
-import React, { Suspense, lazy } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { ReactQueryDevtools } from '@tanstack/react-query-devtools';
-import { AuthProvider } from './context/AuthContext';
-import { CartProvider } from './context/CartContext';
-import { ToastProvider } from './context/ToastContext';
-import { getErrorMessage } from './utils/errorMessages';
+import React, { lazy, Suspense, useEffect, useContext, useState } from 'react';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { FavoritesProvider } from './context/FavoritesContext';
+import { CompareProvider } from './context/CompareContext';
+import { NetworkProvider } from './context/NetworkContext';
+import { LoadingProvider, LoadingContext } from './context/LoadingContext';
+import { ThemeProvider } from './context/ThemeContext';
+import { toast } from './utils/toast';
+import { setLoadingCallback, setLogoutCallback, setEmailNotVerifiedCallback } from './api/client';
+import ErrorBoundary from './components/ErrorBoundary';
+import { RouteErrorBoundary } from './components/RouteErrorBoundary';
 import Navbar from './components/Navbar';
-import Footer from './components/Footer';
-import ProtectedRoute from './components/ProtectedRoute';
+import AnnouncementBanner from './components/AnnouncementBanner';
+import EmailVerificationBanner from './components/EmailVerificationBanner';
+import SeedBackupBanner from './components/SeedBackupBanner';
 import LoadingSpinner from './components/LoadingSpinner';
+import PageLoader from './components/PageLoader';
+import UpdatePrompt from './components/UpdatePrompt';
+import OfflineBanner from './components/OfflineBanner';
+import { queryClient } from './lib/queryClient';
+import { startOutboxSync } from './utils/draftOutbox';
+import { getLocaleDirection } from './i18n';
+import { initSentry } from './utils/sentry';
 
 const ReactQueryDevtools = import.meta.env.DEV
   ? lazy(() => import('@tanstack/react-query-devtools').then(m => ({ default: m.ReactQueryDevtools })))
   : () => null;
-import { initSentry } from './utils/sentry';
 
 const LoginPage = lazy(() => import('./pages/Auth').then(m => ({ default: m.LoginPage })));
 const RegisterPage = lazy(() => import('./pages/Auth').then(m => ({ default: m.RegisterPage })));
@@ -22,27 +35,29 @@ const ForgotPasswordPage = lazy(() => import('./pages/PasswordReset').then(m => 
 const ResetPasswordPage = lazy(() => import('./pages/PasswordReset').then(m => ({ default: m.ResetPasswordPage })));
 const VerifyEmailPage = lazy(() => import('./pages/VerifyEmail').then(m => ({ default: m.VerifyEmailPage })));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
-const Home = lazy(() => import('./pages/Home'));
 const Marketplace = lazy(() => import('./pages/Marketplace'));
+const Compare = lazy(() => import('./pages/Compare'));
 const ProductDetail = lazy(() => import('./pages/ProductDetail'));
+const Wallet = lazy(() => import('./pages/Wallet'));
 const Orders = lazy(() => import('./pages/Orders'));
 const Disputes = lazy(() => import('./pages/Disputes'));
-const DisputeDetail = lazy(() => import('./pages/DisputeDetail'));
-const Wallet = lazy(() => import('./pages/Wallet'));
-const Notifications = lazy(() => import('./pages/Notifications'));
-const Messages = lazy(() => import('./pages/Messages'));
+const DisputeDetail = lazy(() => import('./pages/DisputeDetailPage'));
+const Subscriptions = lazy(() => import('./pages/Subscriptions'));
 const FarmerProfile = lazy(() => import('./pages/FarmerProfile'));
-const Settings = lazy(() => import('./pages/Settings'));
 const AdminDashboard = lazy(() => import('./pages/AdminDashboard'));
-const Login = lazy(() => import('./pages/Login'));
-const Register = lazy(() => import('./pages/Register'));
+const AddressBook = lazy(() => import('./pages/AddressBook'));
+const Settings = lazy(() => import('./pages/Settings'));
+const AccountRecovery = lazy(() => import('./pages/Settings').then(m => ({ default: m.AccountRecovery })));
+const BackupPhrase = lazy(() => import('./pages/BackupPhrase'));
+const Messages = lazy(() => import('./pages/Messages'));
+const Notifications = lazy(() => import('./pages/Notifications'));
+const Auctions = lazy(() => import('./pages/AuctionsPage'));
+const AuctionDetail = lazy(() => import('./pages/AuctionsPage').then(m => ({ default: m.AuctionDetailPage })));
 const NotFound = lazy(() => import('./pages/NotFound'));
-const Auctions = lazy(() => import('./pages/Auctions'));
-const AuctionDetail = lazy(() => import('./pages/AuctionDetail'));
 
 function RoleMismatch({ role }) {
   useEffect(() => {
-    showToast(`This page is for ${role}s only`, 'error');
+    toast.error(`This page is for ${role}s only`);
   }, [role]);
   return <Navigate to="/" replace />;
 }
@@ -54,13 +69,6 @@ function PrivateRoute({ children, role }) {
   if (!user) return <Navigate to="/login" replace state={{ from: location }} />;
   if (role && user.role !== role) return <RoleMismatch role={role} />;
   return children;
-}
-
-function RoleMismatch({ role }) {
-  useEffect(() => {
-    showToast(`This page is for ${role}s only`, 'error');
-  }, [role]);
-  return <Navigate to="/" replace />;
 }
 
 function Home() {
@@ -112,6 +120,7 @@ function AppContent() {
       </a>
       <AnnouncementBanner />
       {showVerifyBanner && <EmailVerificationBanner email={user?.email} onDismiss={() => setShowVerifyBanner(false)} />}
+      <SeedBackupBanner />
       <Navbar />
       <LoadingSpinner />
       <UpdatePrompt />
@@ -137,8 +146,13 @@ function AppContent() {
             <Route path="/farmer/:id" element={<FarmerProfile />} />
             <Route path="/dashboard" element={<PrivateRoute role="farmer"><Dashboard /></PrivateRoute>} />
             <Route path="/admin" element={<PrivateRoute role="admin"><AdminDashboard /></PrivateRoute>} />
+            <Route path="/disputes" element={<PrivateRoute><Disputes /></PrivateRoute>} />
+            <Route path="/disputes/:id" element={<PrivateRoute><DisputeDetail /></PrivateRoute>} />
+            <Route path="/addresses" element={<PrivateRoute><AddressBook /></PrivateRoute>} />
             <Route path="/address-book" element={<PrivateRoute><AddressBook /></PrivateRoute>} />
             <Route path="/settings" element={<PrivateRoute><Settings /></PrivateRoute>} />
+            <Route path="/recover" element={<AccountRecovery />} />
+            <Route path="/backup-phrase" element={<PrivateRoute><BackupPhrase /></PrivateRoute>} />
             <Route path="/account-recovery" element={<PrivateRoute><AccountRecovery /></PrivateRoute>} />
             <Route path="/messages" element={<PrivateRoute><Messages /></PrivateRoute>} />
             <Route path="/notifications" element={<PrivateRoute><Notifications /></PrivateRoute>} />
@@ -173,122 +187,13 @@ function App() {
             </AuthProvider>
           </NetworkProvider>
         </ThemeProvider>
-        {import.meta.env.DEV && <ReactQueryDevtools initialIsOpen={false} />}
+        {import.meta.env.DEV && (
+          <Suspense fallback={null}>
+            <ReactQueryDevtools initialIsOpen={false} />
+          </Suspense>
+        )}
       </QueryClientProvider>
     </ErrorBoundary>
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 1000 * 60 * 5,
-      retry: 1,
-      refetchOnWindowFocus: false,
-    },
-    mutations: {
-      onError: (error) => {
-        const message = getErrorMessage(error);
-        if (typeof window !== 'undefined' && window.dispatchEvent) {
-          window.dispatchEvent(new CustomEvent('app:error', { detail: message }));
-        }
-      },
-    },
-  },
-});
-
-function App() {
-  return (
-    <QueryClientProvider client={queryClient}>
-      <Router>
-        <AuthProvider>
-          <CartProvider>
-            <ToastProvider>
-              <div className="app">
-                <Navbar />
-                <main className="app-main">
-                  <Suspense fallback={<LoadingSpinner />}>
-                    <Routes>
-                      <Route path="/" element={<Home />} />
-                      <Route path="/marketplace" element={<Marketplace />} />
-                      <Route path="/products/:id" element={<ProductDetail />} />
-                      <Route path="/farmers/:id" element={<FarmerProfile />} />
-                      <Route path="/login" element={<Login />} />
-                      <Route path="/register" element={<Register />} />
-                      <Route
-                        path="/orders"
-                        element={
-                          <ProtectedRoute>
-                            <Orders />
-                          </ProtectedRoute>
-                        }
-                      />
-                      <Route
-                        path="/disputes"
-                        element={
-                          <ProtectedRoute>
-                            <Disputes />
-                          </ProtectedRoute>
-                        }
-                      />
-                      <Route
-                        path="/disputes/:id"
-                        element={
-                          <ProtectedRoute>
-                            <DisputeDetail />
-                          </ProtectedRoute>
-                        }
-                      />
-                      <Route
-                        path="/wallet"
-                        element={
-                          <ProtectedRoute>
-                            <Wallet />
-                          </ProtectedRoute>
-                        }
-                      />
-                      <Route
-                        path="/notifications"
-                        element={
-                          <ProtectedRoute>
-                            <Notifications />
-                          </ProtectedRoute>
-                        }
-                      />
-                      <Route
-                        path="/messages"
-                        element={
-                          <ProtectedRoute>
-                            <Messages />
-                          </ProtectedRoute>
-                        }
-                      />
-                      <Route
-                        path="/settings"
-                        element={
-                          <ProtectedRoute>
-                            <Settings />
-                          </ProtectedRoute>
-                        }
-                      />
-                      <Route
-                        path="/admin"
-                        element={
-                          <ProtectedRoute requiredRole="admin">
-                            <AdminDashboard />
-                          </ProtectedRoute>
-                        }
-                      />
-                      <Route path="/404" element={<NotFound />} />
-                      <Route path="*" element={<Navigate to="/404" replace />} />
-                    </Routes>
-                  </Suspense>
-                </main>
-                <Footer />
-              </div>
-            </ToastProvider>
-          </CartProvider>
-        </AuthProvider>
-      </Router>
-      {import.meta.env.DEV && <ReactQueryDevtools initialIsOpen={false} />}
-    </QueryClientProvider>
   );
 }
 

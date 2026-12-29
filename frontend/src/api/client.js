@@ -266,6 +266,9 @@ function toQs(params = {}) {
   return entries.length ? `?${new URLSearchParams(entries).toString()}` : '';
 }
 
+// Header read by the backend's requireStepUp2FA middleware.
+const stepUpHeaders = (code) => (code ? { 'X-2FA-Code': code } : {});
+
 export const api = {
   getNetwork: () => request('/network'),
   register: (body) => request('/auth/register', { method: 'POST', body }),
@@ -411,11 +414,14 @@ export const api = {
     const headers = {};
     if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
     const url = path.startsWith('http') ? path : `${BASE}${path}`;
-    const res = await fetch(url, { credentials: 'include', headers, ...options });
+    const res = await fetch(url, { credentials: 'include', ...options, headers: { ...headers, ...options.headers } });
     if (!res.ok) {
       const d = await res.json().catch(() => ({}));
       const message = d.message || d.error || `Download failed (${res.status})`;
-      throw new Error(message);
+      const err = new Error(message);
+      err.code = d.code;
+      err.status = res.status;
+      throw err;
     }
     const blob = await res.blob();
     const objectUrl = URL.createObjectURL(blob);
@@ -426,6 +432,9 @@ export const api = {
     // Use setTimeout to allow download to begin before revoking
     setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
   },
+
+  exportSales: ({ from, to }, code) =>
+    api.downloadFile(`/orders/sales/export${toQs({ format: 'csv', from, to })}`, `sales_${from}_${to}.csv`, { headers: stepUpHeaders(code) }),
 
   approveReturn: (orderId) => request(`/orders/${orderId}/return/approve`, { method: 'PATCH' }),
   rejectReturn: (orderId, reject_reason) => request(`/orders/${orderId}/return/reject`, { method: 'PATCH', body: { reject_reason } }),
@@ -463,7 +472,11 @@ export const api = {
   getConversations: (params) => request(`/messages${toQs(params)}`),
   getThread: (userId, params) => request(`/messages/${encodeURIComponent(userId)}${toQs(params)}`),
   sendMessage: (body) => request('/messages', { method: 'POST', body }),
-  markConversationRead: (userId) => request(`/messages/${encodeURIComponent(userId)}/read`, { method: 'POST' }),
+  // params.order_id: an order id, or 'none' for messages not linked to an order (#1905).
+  markConversationRead: (userId, params) => request(`/messages/${encodeURIComponent(userId)}/read${toQs(params)}`, { method: 'POST' }),
+  blockUser: (userId) => request('/messages/block', { method: 'POST', body: { blocked_user_id: userId } }),
+  unblockUser: (userId) => request(`/messages/block/${encodeURIComponent(userId)}`, { method: 'DELETE' }),
+  reportMessage: (messageId, reason) => request(`/messages/${encodeURIComponent(messageId)}/report`, { method: 'POST', body: { reason } }),
 
   // Notification center (cursor-paginated, BE-24)
   getNotifications: (params) => request(`/notifications${toQs(params)}`),
@@ -637,9 +650,16 @@ export const api = {
     request('/products/import', { method: 'POST', body: { products } }),
   // Seed phrase backup & recovery
   getSeedPhrase: (password, totp) =>
-    request('/auth/seed-phrase', { method: 'POST', body: totp ? { password, totp } : { password } }),
+    request('/auth/seed-phrase', { method: 'POST', body: totp ? { password, totp } : { password }, headers: stepUpHeaders(totp) }),
+  confirmSeedBackup: () => request('/auth/seed-phrase/confirm-backup', { method: 'POST' }),
   resolveFederation: (address) => request(`/wallet/resolve-federation?address=${encodeURIComponent(address)}`),
-  recoverAccount: (body) => request('/auth/recover', { method: 'POST', body }),
+  // No refresh-and-retry: a 401 here is a wrong password or phrase, not an expired session.
+  recoverAccount: (body) => request('/auth/recover', { method: 'POST', body }, false),
+
+  // Active sessions (#1903). `code` is the step-up 2FA code, when the backend asks for one.
+  getSessions: () => request('/auth/sessions'),
+  revokeSession: (id, code) => request(`/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', headers: stepUpHeaders(code) }),
+  revokeOtherSessions: (code) => request('/auth/sessions', { method: 'DELETE', headers: stepUpHeaders(code) }),
   // Availability calendar
   getCalendar: (productId) => request(`/products/${productId}/calendar`),
   setCalendarWeek: (productId, body) => request(`/products/${productId}/calendar`, { method: 'POST', body }),

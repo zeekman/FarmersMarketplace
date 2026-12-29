@@ -1,12 +1,13 @@
 const productsRouter = require('express').Router();
 const ordersRouter = require('express').Router();
 const { stringify } = require('csv-stringify');
-const { PassThrough } = require('stream');
+const { Readable, pipeline } = require('stream');
 const PDFDocument = require('pdfkit');
 const db = require('../db/schema');
 const auth = require('../middleware/auth');
 const requireStepUp2FA = require('../middleware/requireStepUp2FA');
 const { err } = require('../middleware/error');
+const logger = require('../logger');
 
 function farmerOnly(req, res, next) {
   if (req.user.role !== 'farmer') return err(res, 403, 'Farmers only', 'forbidden');
@@ -20,38 +21,18 @@ function streamCsv(res, filename, columns, queryFn) {
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
 
-  const stringifier = stringify({ header: true, columns });
-  stringifier.pipe(res);
-
-  let offset = 0;
-  let done = false;
-  let fetching = false;
-
-  async function fetchNext() {
-    if (fetching || done) return;
-    fetching = true;
-    try {
+  // Pull batches until the query is exhausted; pipeline() handles backpressure.
+  async function* rowSource() {
+    for (let offset = 0; ; offset += BATCH_SIZE) {
       const { rows } = await queryFn(offset, BATCH_SIZE);
-      if (rows.length === 0) {
-        stringifier.end();
-        done = true;
-        return;
-      }
-      for (const row of rows) {
-        stringifier.write(row);
-      }
-      offset += BATCH_SIZE;
-    } catch (e) {
-      res.status(500).end('CSV export error');
-      done = true;
-    } finally {
-      fetching = false;
+      yield* rows;
+      if (rows.length < BATCH_SIZE) return;
     }
   }
 
-  // Start fetching and continue as stream drains
-  fetchNext();
-  stringifier.on('drain', fetchNext);
+  pipeline(Readable.from(rowSource()), stringify({ header: true, columns }), res, (e) => {
+    if (e) logger.error('csv_export_error', { error: e.message });
+  });
 }
 
 function buildPdf(res, filename, title, columns, rows, totals) {

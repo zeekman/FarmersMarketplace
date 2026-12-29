@@ -1,6 +1,7 @@
 import React from 'react';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { vi, describe, it, expect } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
 import OrderManagementPanel from '../components/dashboard/OrderManagementPanel';
 
 const sales = [
@@ -11,7 +12,7 @@ const sales = [
 
 describe('OrderManagementPanel', () => {
   it('renders mixed statuses with their status indicators', () => {
-    render(<OrderManagementPanel sales={sales} />);
+    render(<OrderManagementPanel sales={sales} />, { wrapper: MemoryRouter });
     expect(screen.getByText(/✅ paid/)).toBeInTheDocument();
     expect(screen.getByText(/📦 shipped/)).toBeInTheDocument();
     expect(screen.getByText(/❌ cancelled/)).toBeInTheDocument();
@@ -19,7 +20,7 @@ describe('OrderManagementPanel', () => {
 
   it('fires status updates with the selected value', () => {
     const onStatusUpdate = vi.fn();
-    render(<OrderManagementPanel sales={sales} onStatusUpdate={onStatusUpdate} />);
+    render(<OrderManagementPanel sales={sales} onStatusUpdate={onStatusUpdate} />, { wrapper: MemoryRouter });
     fireEvent.change(screen.getAllByRole('combobox')[0], { target: { value: 'delivered' } });
     expect(onStatusUpdate).toHaveBeenCalledWith(1, 'delivered');
   });
@@ -27,7 +28,7 @@ describe('OrderManagementPanel', () => {
   it('fires each return action once and disables both controls immediately', () => {
     const onApproveReturn = vi.fn();
     const onRejectReturn = vi.fn();
-    render(<OrderManagementPanel sales={sales} onApproveReturn={onApproveReturn} onRejectReturn={onRejectReturn} />);
+    render(<OrderManagementPanel sales={sales} onApproveReturn={onApproveReturn} onRejectReturn={onRejectReturn} />, { wrapper: MemoryRouter });
     const approve = screen.getByRole('button', { name: /approve & refund/i });
     const reject = screen.getByRole('button', { name: /reject/i });
     fireEvent.click(approve);

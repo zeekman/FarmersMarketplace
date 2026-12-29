@@ -1,12 +1,14 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { validatePassword } from '../utils/validation';
-import TwoFactorAuth from '../components/TwoFactorAuth';
 import { getErrorMessage } from '../utils/errorMessages';
 import { toast } from '../utils/toast';
 import { PasswordStrength } from '../components/PasswordStrength';
+import { findInvalidWords, loadWordlist, normalizeMnemonic, pickPositions, splitMnemonic } from '../utils/seedPhrase';
+import SecuritySettings from './settings/SecuritySettings';
 
 const s = {
   page:    { maxWidth: 640, margin: '0 auto', padding: 24 },
@@ -49,23 +51,6 @@ const s = {
 
 const CONFIRM_PHRASE = 'delete my account';
 
-function PasswordStrengthBar({ password }) {
-  if (!password) return null;
-  const issues = validatePassword(password);
-  const score = 4 - issues.length; // 0–4
-  const colors = ['#c0392b', '#e67e22', '#f1c40f', '#27ae60', '#2d6a4f'];
-  const labels = ['Weak', 'Weak', 'Fair', 'Good', 'Strong'];
-  return (
-    <div style={{ marginTop: 6 }}>
-      <div style={{ display: 'flex', gap: 3 }}>
-        {[0, 1, 2, 3].map(i => (
-          <div key={i} style={{ flex: 1, height: 4, borderRadius: 2, background: i < score ? colors[score] : '#e0e0e0' }} />
-        ))}
-      </div>
-      <div style={{ fontSize: 11, color: colors[score], marginTop: 3 }}>{labels[score]}</div>
-      {issues.length > 0 && (
-        <div style={{ fontSize: 11, color: '#888', marginTop: 2 }}>Needs: {issues.join(', ')}</div>
-      )}
 function useToast() {
   const [toast, setToast] = useState(null);
   const show = useCallback((type, text) => {
@@ -396,8 +381,6 @@ function SettingsAccountBody() {
                   Your Stellar wallet still holds <strong>{balanceInfo.balance.toFixed(4)} XLM</strong>.
                   If you delete your account without sweeping, these funds will be permanently inaccessible.
                 </div>
-                <p style={{ fontSize: 13, color: 'var(--color-text-secondary)', marginBottom: 8, lineHeight: 1.5 }}>
-                  We recommend withdrawing your funds first. Go to your{' '}
                 <p style={{ fontSize: 13, color: '#555', marginBottom: 12, lineHeight: 1.5 }}>
                   <strong>Option 1: Sweep to another wallet</strong> — We can transfer all funds to a Stellar address you control, then delete your account safely.
                 </p>
@@ -463,18 +446,19 @@ function SettingsAccountBody() {
 
 // ── Seed Phrase Backup Section ────────────────────────────────────────────────
 const SEED_AUTO_HIDE_MS = 60_000;
-const CLIPBOARD_CLEAR_MS = 60_000;
-const VERIFY_POSITIONS = [3, 7, 11];
 // Keep browsers, translators and extensions from processing the phrase.
 const SENSITIVE_TEXT_PROPS = { autoComplete: 'off', spellCheck: false, translate: 'no', className: 'notranslate' };
 
 function SeedPhraseBackup() {
+  const { t } = useTranslation();
+  const { updateUser } = useAuth();
   const [password, setPassword]   = useState('');
   const [totp, setTotp]           = useState('');
   const [needsTotp, setNeedsTotp] = useState(false);
   const [mnemonic, setMnemonic]   = useState(null);
   const [revealed, setRevealed]   = useState(false);
-  const [copied, setCopied]       = useState(false);
+  const [backedUp, setBackedUp]   = useState(false);
+  const [positions, setPositions] = useState([]);
   const [loading, setLoading]     = useState(false);
   const [error, setError]         = useState('');
   const [confirmed, setConfirmed] = useState(false);
@@ -482,8 +466,6 @@ function SeedPhraseBackup() {
   const [answers, setAnswers]     = useState({});
   const [verifyResult, setVerifyResult] = useState(null);
   const hideTimer = useRef(null);
-  const clipboardTimer = useRef(null);
-  const copiedRef = useRef(false);
 
   useEffect(() => {
     api.get2FAStatus().then(d => setNeedsTotp(!!d?.enabled)).catch(() => {});
@@ -494,36 +476,32 @@ function SeedPhraseBackup() {
     setMnemonic(null);
     setRevealed(false);
     setConfirmed(false);
-    setCopied(false);
     setVerifying(false);
     setAnswers({});
     setVerifyResult(null);
   }, []);
 
-  // Auto-hide after 60 s and wipe the phrase from state on unmount.
+  // Auto-hide after 60 s (restarted when the check begins) and wipe the phrase from state on unmount.
   useEffect(() => {
     if (!mnemonic) return undefined;
     hideTimer.current = setTimeout(handleHide, SEED_AUTO_HIDE_MS);
     return () => clearTimeout(hideTimer.current);
-  }, [mnemonic, handleHide]);
+  }, [mnemonic, verifying, handleHide]);
 
   // Hide when the tab is backgrounded (screen-share, shoulder-surfing).
   useEffect(() => {
     function onVisibilityChange() {
       if (document.visibilityState === 'hidden') handleHide();
     }
+    // Another window may be a recorder or a screenshot tool: blur, but keep the user's place.
+    const onBlur = () => setRevealed(false);
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('blur', onBlur);
+    };
   }, [handleHide]);
-
-  // On unmount, wipe the phrase and, if it was copied, clear the clipboard now
-  // (the pending timer would otherwise be lost with the component).
-  useEffect(() => () => {
-    clearTimeout(hideTimer.current);
-    clearTimeout(clipboardTimer.current);
-    setMnemonic(null);
-    if (copiedRef.current) navigator.clipboard?.writeText('').catch(() => {});
-  }, []);
 
   async function handleReveal(e) {
     e.preventDefault();
@@ -537,35 +515,35 @@ function SeedPhraseBackup() {
       setPassword('');
       setTotp('');
     } catch (err) {
-      if (err.code === 'totp_required') setNeedsTotp(true);
+      if (err.code === 'totp_required' || err.code === 'step_up_required') setNeedsTotp(true);
       setError(getErrorMessage(err));
     } finally {
       setLoading(false);
     }
   }
 
-  function handleCopy() {
-    const phrase = mnemonic;
-    navigator.clipboard.writeText(phrase).then(() => {
-      copiedRef.current = true;
-      setCopied(true);
-      clearTimeout(clipboardTimer.current);
-      // Best effort: only clear the clipboard if it still holds the phrase.
-      clipboardTimer.current = setTimeout(async () => {
-        try {
-          const current = await navigator.clipboard.readText();
-          if (current === phrase) await navigator.clipboard.writeText('');
-        } catch { /* clipboard read not permitted — nothing more we can do */ }
-      }, CLIPBOARD_CLEAR_MS);
-    });
+  function startVerify() {
+    setPositions(pickPositions(words.length));
+    setAnswers({});
+    setVerifyResult(null);
+    setVerifying(true);
+    setRevealed(false);
   }
 
-  function handleVerify(e) {
+  async function handleVerify(e) {
     e.preventDefault();
-    const ok = VERIFY_POSITIONS.every(
-      pos => (answers[pos] || '').trim().toLowerCase() === words[pos - 1]
-    );
+    const ok = positions.every(pos => normalizeMnemonic(answers[pos]) === words[pos - 1]);
     setVerifyResult(ok);
+    if (!ok) return;
+    setError('');
+    try {
+      await api.confirmSeedBackup();
+      updateUser({ needsSeedBackup: false });
+      handleHide();
+      setBackedUp(true);
+    } catch (err) {
+      setError(getErrorMessage(err));
+    }
   }
 
   const words = mnemonic ? mnemonic.split(' ') : [];
@@ -578,6 +556,7 @@ function SeedPhraseBackup() {
         Keep it somewhere safe and never share it with anyone.
       </p>
 
+      {backedUp && <div style={s.ok} role="status">{t('seedBackup.confirmed')}</div>}
       {!mnemonic ? (
         <form onSubmit={handleReveal} noValidate autoComplete="off">
           <div style={s.warn}>
@@ -621,7 +600,7 @@ function SeedPhraseBackup() {
           </div>
 
           <div
-            style={{ ...s.wordGrid, filter: revealed ? 'none' : 'blur(6px)', transition: 'filter 0.15s', userSelect: revealed ? 'text' : 'none' }}
+            style={{ ...s.wordGrid, filter: revealed ? 'none' : 'blur(6px)', transition: 'filter 0.15s', userSelect: 'none' }}
             aria-label="Seed phrase words"
             aria-hidden={!revealed}
             translate="no"
@@ -630,11 +609,6 @@ function SeedPhraseBackup() {
             data-lpignore="true"
             autoComplete="off"
             spellCheck={false}
-            onMouseDown={() => setRevealed(true)}
-            onMouseUp={() => setRevealed(false)}
-            onMouseLeave={() => setRevealed(false)}
-            onTouchStart={() => setRevealed(true)}
-            onTouchEnd={() => setRevealed(false)}
           >
             {/* Seed words can repeat, and the list is static and never reordered,
                 so the position is the identity here. */}
@@ -646,7 +620,7 @@ function SeedPhraseBackup() {
               </div>
             ))}
           </div>
-          <p style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 6 }}>Press and hold the words, or use “Show”, to reveal them.</p>
+          <p style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 6 }}>{t('seedBackup.showHint')}</p>
 
           <div style={{ marginTop: 16, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, cursor: 'pointer' }}>
@@ -663,26 +637,17 @@ function SeedPhraseBackup() {
             <button style={s.btnSm} type="button" onClick={() => setRevealed(r => !r)}>
               {revealed ? 'Blur' : 'Show'}
             </button>
-            <button style={s.btnSm} type="button" onClick={handleCopy} disabled={!confirmed}>
-              {copied ? '✓ Copied' : 'Copy to clipboard'}
-            </button>
-            <button style={s.btnSm} type="button" onClick={() => { setVerifying(true); setRevealed(false); }} disabled={!confirmed}>
+            <button style={s.btnSm} type="button" onClick={startVerify} disabled={!confirmed}>
               Verify backup
             </button>
             <button style={s.btnGray} type="button" onClick={handleHide}>Hide</button>
           </div>
 
-          {copied && (
-            <div style={{ ...s.warn, marginTop: 12 }} role="status">
-              ⚠️ Your seed phrase is on the clipboard. Paste it somewhere safe now — we will try to clear the clipboard in 60 seconds.
-            </div>
-          )}
-
           {verifying && (
             <form onSubmit={handleVerify} noValidate autoComplete="off" style={{ marginTop: 14 }}>
-              <p style={{ fontSize: 13, color: 'var(--color-text-secondary)', marginBottom: 8 }}>Enter words {VERIFY_POSITIONS.join(', ')} to confirm your backup.</p>
+              <p style={{ fontSize: 13, color: 'var(--color-text-secondary)', marginBottom: 8 }}>{t('seedBackup.enterWords', { positions: positions.join(', ') })}</p>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {VERIFY_POSITIONS.map(pos => (
+                {positions.map(pos => (
                   <input
                     key={pos}
                     aria-label={`Word ${pos}`}
@@ -695,7 +660,7 @@ function SeedPhraseBackup() {
                 ))}
               </div>
               <button style={s.btnSm} type="submit">Check</button>
-              {verifyResult === true && <div style={s.ok} role="status">✓ Backup verified.</div>}
+              {error && <div style={s.err} role="alert">{error}</div>}
               {verifyResult === false && <div style={s.err} role="alert">Those words don't match. Check your written backup.</div>}
             </form>
           )}
@@ -707,12 +672,21 @@ function SeedPhraseBackup() {
 
 // ── Account Recovery Section ──────────────────────────────────────────────────
 function AccountRecovery() {
+  const { t } = useTranslation();
   const { login } = useAuth();
   const navigate  = useNavigate();
   const [form, setForm]   = useState({ email: '', password: '', mnemonic: '' });
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState('');
   const [success, setSuccess] = useState('');
+  const [wordlist, setWordlist] = useState(null);
+
+  useEffect(() => {
+    // Without the list the backend still validates the phrase.
+    loadWordlist().then(setWordlist).catch(() => {});
+  }, []);
+
+  const invalidWords = wordlist ? findInvalidWords(form.mnemonic, wordlist) : [];
 
   function handleChange(field, value) {
     setForm(f => ({ ...f, [field]: value }));
@@ -726,13 +700,14 @@ function AccountRecovery() {
     if (!email || !password || !mnemonic.trim()) {
       return setError('All fields are required.');
     }
-    const wordCount = mnemonic.trim().split(/\s+/).length;
+    const wordCount = splitMnemonic(mnemonic).length;
     if (wordCount !== 12 && wordCount !== 24) {
       return setError('Seed phrase must be 12 or 24 words.');
     }
+    if (invalidWords.length > 0) return setError(t('apiErrors.invalid_mnemonic'));
     setLoading(true);
     try {
-      const data = await api.recoverAccount({ email, password, mnemonic: mnemonic.trim() });
+      const data = await api.recoverAccount({ email, password, mnemonic: normalizeMnemonic(mnemonic) });
       login(data.token, data.user);
       setSuccess('Wallet recovered successfully. Redirecting…');
       setTimeout(() => navigate(data.user.role === 'farmer' ? '/dashboard' : '/marketplace'), 1500);
@@ -781,7 +756,15 @@ function AccountRecovery() {
           placeholder="word1 word2 word3 … word24"
           spellCheck={false}
           autoComplete="off"
+          autoCapitalize="none"
+          aria-invalid={invalidWords.length > 0}
+          aria-describedby="rec-mnemonic-hint"
         />
+        <div id="rec-mnemonic-hint" role="status" style={{ fontSize: 12, color: invalidWords.length ? 'var(--color-danger)' : 'var(--color-text-muted)' }}>
+          {invalidWords.length
+            ? t('seedBackup.invalidWords', { words: invalidWords.join(', ') })
+            : t('seedBackup.wordCount', { n: splitMnemonic(form.mnemonic).length })}
+        </div>
 
         {error   && <div style={s.err} role="alert">{error}</div>}
         {success && <div style={s.ok}  role="status">{success}</div>}
@@ -960,13 +943,8 @@ export default function Settings() {
           <PushNotificationSettings />
           <SettingsAccountBody />
           <PasswordChangeForm />
-          <TwoFactorAuth />
+          <SecuritySettings />
           <SeedPhraseBackup />
-          <div style={s.card}>
-            <div style={s.section}>Security</div>
-            <div style={s.desc}>Protect your account with two-factor authentication.</div>
-            <TwoFactorAuth />
-          </div>
         </>
       ) : (
         <AccountRecovery />
@@ -975,4 +953,4 @@ export default function Settings() {
   );
 }
 
-export { AccountRecovery };
+export { AccountRecovery, SeedPhraseBackup };
